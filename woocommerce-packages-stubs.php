@@ -466,6 +466,12 @@ namespace {
         {
         }
         /**
+         * Initialize the list table early on WooCommerce's Scheduled Actions tab.
+         */
+        public function maybe_process_wc_admin_ui()
+        {
+        }
+        /**
          * Renders the Admin UI
          */
         public function render_admin_ui()
@@ -2892,6 +2898,12 @@ namespace {
          */
         private static $data_store_initialized = \false;
         /**
+         * Initialized from a plugin's uninstall routine.
+         *
+         * @var bool
+         */
+        private static $is_uninstalling = \false;
+        /**
          * Factory.
          */
         public static function factory()
@@ -2925,6 +2937,21 @@ namespace {
          * Get AdminView instance.
          */
         public static function admin_view()
+        {
+        }
+        /**
+         * Whether this copy of Action Scheduler was initialized from a plugin's uninstall routine.
+         *
+         * WordPress deactivates a plugin before including its uninstall.php, so a plugin that bundles
+         * Action Scheduler has to load and initialize it there in order to clean up its own actions. Such
+         * a request must not set up the runtime: WordPress deletes the host plugin's files later in the
+         * same request, so anything left hooked or newly scheduled outlives the code that would serve it.
+         *
+         * @since 4.2.0
+         *
+         * @return bool
+         */
+        public static function is_uninstalling()
         {
         }
         /**
@@ -4323,6 +4350,15 @@ namespace {
         {
         }
         /**
+         * Release keys left behind by custom terminal-status transitions, without deleting action history.
+         *
+         * @internal
+         * @return void
+         */
+        public function release_stale_unique_action_keys()
+        {
+        }
+        /**
          * Flush all store caches.
          */
         public function flush_caches()
@@ -4405,6 +4441,18 @@ namespace {
          * @return string Placeholder to use for given column.
          */
         private function get_placeholder_for_column($column_name)
+        {
+        }
+        /**
+         * Generate the versioned identity key for a unique action.
+         *
+         * Scheduling details and priority are intentionally excluded to preserve the existing uniqueness contract.
+         *
+         * @param ActionScheduler_Action $action Action object.
+         * @return string
+         * @throws \RuntimeException If the action identity cannot be encoded.
+         */
+        private function get_unique_action_key(\ActionScheduler_Action $action)
         {
         }
         /**
@@ -6735,7 +6783,7 @@ namespace {
          *
          * @var int
          */
-        protected $schema_version = 8;
+        protected $schema_version = 9;
         /**
          * Construct.
          */

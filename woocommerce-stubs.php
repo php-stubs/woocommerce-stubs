@@ -179,6 +179,9 @@ namespace {
          * - CLONE_MODE_DUPLICATE (default): Forces reading of Meta and clears meta IDs for duplication (backward compatible).
          * - CLONE_MODE_CACHE: Preserves meta IDs for caching purposes.
          *
+         * The clone also gets its own date objects, because DateTime::modify() changes the object in place.
+         * The clone is not fully isolated: an object stored as a meta value stays shared with the original.
+         *
          * @since 3.0.2
          */
         public function __clone()
@@ -1796,6 +1799,12 @@ namespace {
         use \WC_Item_Totals;
         use \Automattic\WooCommerce\Internal\CostOfGoodsSold\CogsAwareTrait;
         /**
+         * Clone mode. A clone of an order keeps the meta IDs, so a cached copy does not insert its meta again.
+         *
+         * @var string
+         */
+        protected $clone_mode = self::CLONE_MODE_CACHE;
+        /**
          * The exception that stopped the last save(), or null when the last save() wrote the order.
          *
          * @var Exception|null
@@ -1922,11 +1931,13 @@ namespace {
         {
         }
         /**
-         * This method overwrites the base class's clone method to make it a no-op. In base class WC_Data, we are unsetting the meta_id to clone.
-         * It seems like this was done to avoid conflicting the metadata when duplicating products. However, doing that does not seems necessary for orders.
-         * In-fact, when we do that for orders, we lose the capability to clone orders with custom meta data by caching plugins. This is because, when we clone an order object for caching, it will clone the metadata without the ID. Unfortunately, when this cached object with nulled meta ID is retrieved, WC_Data will consider it as a new meta and will insert it as a new meta-data causing duplicates.
+         * Clone the order.
          *
-         * Eventually, we should move away from overwriting the __clone method in base class itself, since it's easily possible to still duplicate the product without having to hook into the __clone method.
+         * Orders use cache mode. A cached copy keeps its meta IDs, so it does not insert its meta again on save.
+         * Each copy gets its own meta, item, and date objects, so a change to one copy does not reach the others.
+         *
+         * Eventually, Core should stop unsetting meta IDs in WC_Data::__clone() for every subclass, and make
+         * duplication an explicit operation. Duplicating an object does not need to hook into __clone().
          *
          * @since 7.6.0
          */
@@ -2565,8 +2576,8 @@ namespace {
          * Get an order item object, based on its type.
          *
          * @since  3.0.0
-         * @param  int  $item_id ID of item to get.
-         * @param  bool $load_from_db Prior to 3.2 this item was loaded direct from WC_Order_Factory, not this object. This param is here for backwards compatibility with that. If false, uses the local items variable instead.
+         * @param  int|string $item_id ID of item to get, or the temporary key of an unsaved item when $load_from_db is false.
+         * @param  bool       $load_from_db Prior to 3.2 this item was loaded direct from WC_Order_Factory, not this object. This param is here for backwards compatibility with that. If false, uses the local items variable instead.
          * @return WC_Order_Item|false
          */
         public function get_item($item_id, $load_from_db = \true)
@@ -2583,9 +2594,21 @@ namespace {
         {
         }
         /**
+         * Get the key an item is stored under in this order's items list.
+         *
+         * Unsaved items are stored under a temporary key such as 'new:fee_lines0' rather than their ID.
+         * Falls back to the item ID when the item isn't in the list, e.g. a filtered copy of a saved item.
+         *
+         * @param WC_Order_Item $item Order item.
+         * @return int|string
+         */
+        private function get_stored_item_key($item)
+        {
+        }
+        /**
          * Remove item from the order.
          *
-         * @param int $item_id Item ID to delete.
+         * @param int|string $item_id Item ID, or the temporary key of an unsaved item, to delete.
          * @return false|void
          */
         public function remove_item($item_id)
@@ -2721,11 +2744,21 @@ namespace {
         {
         }
         /**
+         * Delete the line of a removed coupon whose use the order counted, and give the use back if this call deleted it.
+         *
+         * @param WC_Order_Item|false $stored_item   Removed coupon line, as stored in this order.
+         * @param WC_Coupon           $coupon_object Removed coupon.
+         * @param int|string          $used_by       User ID or billing email to use when no identity was stored.
+         */
+        private function release_removed_coupon_usage($stored_item, \WC_Coupon $coupon_object, $used_by): void
+        {
+        }
+        /**
          * Delete the coupon line of an order that counted its use, and tell whether this call should give the use back.
          *
          * Only the call that deleted the line gives the use back, and only while the stored order is still counted, so
          * parallel removals and a parallel cancellation give it back at most once.
-         * If a cancellation runs at the same moment, both can skip it and the count stays one too high.
+         * If a cancellation, or a removal that empties the order, runs at the same moment, both can skip it and the count stays one too high.
          *
          * @param WC_Order_Item|false $stored_item Removed coupon line, as stored in this order.
          * @return bool|null True if this call should give the coupon's use back, false if not, null if another call deleted the line or the delete failed.
@@ -2734,11 +2767,29 @@ namespace {
         {
         }
         /**
-         * Whether the stored order has its coupon usage recorded.
-         *
-         * @return bool
+         * Clear the counted flag when the order has no coupon left.
          */
-        private function has_recorded_coupon_usage(): bool
+        private function clear_recorded_coupon_usage_without_coupons(): void
+        {
+        }
+        /**
+         * Get the identity each coupon was counted under, keyed by coupon ID.
+         *
+         * Reads and writes go through a fresh order instance, like wc_update_coupon_usage_counts(), so this
+         * instance never holds a stale copy of the key.
+         *
+         * @return array
+         */
+        private function get_coupon_usage_identities()
+        {
+        }
+        /**
+         * Store the identity each coupon was counted under, or clear it when there are none.
+         *
+         * @param array $identities Identities keyed by coupon ID.
+         * @return void
+         */
+        private function save_coupon_usage_identities(array $identities)
         {
         }
         /**
@@ -2781,6 +2832,15 @@ namespace {
          * @return void
          */
         protected function set_coupon_discount_amounts($discounts)
+        {
+        }
+        /**
+         * Find the unsaved coupon item for a code. A coupon line has no ID until the order is saved.
+         *
+         * @param string $coupon_code Coupon code.
+         * @return WC_Order_Item_Coupon|null
+         */
+        private function get_unsaved_coupon_item(string $coupon_code): ?\WC_Order_Item_Coupon
         {
         }
         /**
@@ -4411,6 +4471,12 @@ namespace {
     {
         use \Automattic\WooCommerce\Internal\CostOfGoodsSold\CogsAwareTrait;
         /**
+         * Regex character class of the characters a GTIN may contain: digits, hyphens, and X/x for the ISBN-10 check digit.
+         *
+         * @since 11.4.0
+         */
+        public const GLOBAL_UNIQUE_ID_CHARACTERS = '0-9Xx\-';
+        /**
          * This is the name of this object type.
          *
          * @var string
@@ -4433,7 +4499,7 @@ namespace {
          *
          * @var array
          */
-        protected $data = array('name' => '', 'slug' => '', 'date_created' => \null, 'date_modified' => \null, 'status' => \false, 'featured' => \false, 'catalog_visibility' => \Automattic\WooCommerce\Enums\CatalogVisibility::VISIBLE, 'description' => '', 'short_description' => '', 'sku' => '', 'global_unique_id' => '', 'price' => '', 'regular_price' => '', 'sale_price' => '', 'date_on_sale_from' => \null, 'date_on_sale_to' => \null, 'total_sales' => '0', 'tax_status' => \Automattic\WooCommerce\Enums\ProductTaxStatus::TAXABLE, 'tax_class' => '', 'manage_stock' => \false, 'stock_quantity' => \null, 'stock_status' => \Automattic\WooCommerce\Enums\ProductStockStatus::IN_STOCK, 'backorders' => 'no', 'low_stock_amount' => '', 'sold_individually' => \false, 'weight' => '', 'length' => '', 'width' => '', 'height' => '', 'upsell_ids' => array(), 'cross_sell_ids' => array(), 'parent_id' => 0, 'reviews_allowed' => \true, 'purchase_note' => '', 'attributes' => array(), 'default_attributes' => array(), 'menu_order' => 0, 'post_password' => '', 'virtual' => \false, 'downloadable' => \false, 'category_ids' => array(), 'tag_ids' => array(), 'brand_ids' => array(), 'shipping_class_id' => 0, 'downloads' => array(), 'image_id' => '', 'gallery_image_ids' => array(), 'download_limit' => -1, 'download_expiry' => -1, 'rating_counts' => array(), 'average_rating' => 0, 'review_count' => 0, 'cogs_value' => \null, 'customs_commodity_code' => \null, 'customs_country_of_origin' => \null, 'customs_description' => \null);
+        protected $data = array('name' => '', 'slug' => '', 'date_created' => \null, 'date_modified' => \null, 'status' => \false, 'featured' => \false, 'catalog_visibility' => \Automattic\WooCommerce\Enums\CatalogVisibility::VISIBLE, 'description' => '', 'short_description' => '', 'sku' => '', 'global_unique_id' => '', 'mpn' => '', 'price' => '', 'regular_price' => '', 'sale_price' => '', 'date_on_sale_from' => \null, 'date_on_sale_to' => \null, 'total_sales' => '0', 'tax_status' => \Automattic\WooCommerce\Enums\ProductTaxStatus::TAXABLE, 'tax_class' => '', 'manage_stock' => \false, 'stock_quantity' => \null, 'stock_status' => \Automattic\WooCommerce\Enums\ProductStockStatus::IN_STOCK, 'backorders' => 'no', 'low_stock_amount' => '', 'sold_individually' => \false, 'weight' => '', 'length' => '', 'width' => '', 'height' => '', 'upsell_ids' => array(), 'cross_sell_ids' => array(), 'parent_id' => 0, 'reviews_allowed' => \true, 'purchase_note' => '', 'attributes' => array(), 'default_attributes' => array(), 'menu_order' => 0, 'post_password' => '', 'virtual' => \false, 'downloadable' => \false, 'category_ids' => array(), 'tag_ids' => array(), 'brand_ids' => array(), 'shipping_class_id' => 0, 'downloads' => array(), 'image_id' => '', 'gallery_image_ids' => array(), 'download_limit' => -1, 'download_expiry' => -1, 'rating_counts' => array(), 'average_rating' => 0, 'review_count' => 0, 'cogs_value' => \null, 'customs_commodity_code' => \null, 'customs_country_of_origin' => \null, 'customs_description' => \null);
         /**
          * Supported features such as 'ajax_add_to_cart'.
          *
@@ -4448,6 +4514,14 @@ namespace {
          * @param int|WC_Product|object $product Product to init.
          */
         public function __construct($product = 0)
+        {
+        }
+        /**
+         * Give the clone its own attribute and download objects.
+         *
+         * @since 11.4.0
+         */
+        public function __clone()
         {
         }
         /**
@@ -4568,6 +4642,16 @@ namespace {
          * @return string
          */
         public function get_global_unique_id($context = 'view')
+        {
+        }
+        /**
+         * Get MPN.
+         *
+         * @since 11.4.0
+         * @param  string $context What the value is for. Valid values are view and edit.
+         * @return string
+         */
+        public function get_mpn($context = 'view')
         {
         }
         /**
@@ -5126,6 +5210,16 @@ namespace {
          * @return void
          */
         public function set_global_unique_id($global_unique_id)
+        {
+        }
+        /**
+         * Set MPN.
+         *
+         * @since 11.4.0
+         * @param string $mpn Product MPN.
+         * @return void
+         */
+        public function set_mpn($mpn)
         {
         }
         /**
@@ -6268,6 +6362,20 @@ namespace {
         protected $_dirty = \false;
         // phpcs:ignore PSR2.Classes.PropertyDeclaration.Underscore
         /**
+         * Session data as loaded from storage, used to work out which keys this request changed.
+         *
+         * @var array
+         */
+        private $loaded_session_snapshot = array();
+        /**
+         * Whether saving should overwrite the stored session instead of merging this request's changes into it.
+         *
+         * True until a snapshot is recorded, so handlers that never record one keep overwriting the stored session.
+         *
+         * @var bool
+         */
+        private $replace_session_on_save = \true;
+        /**
          * Init hooks and session data. Extended by child classes.
          *
          * @since 3.3.0
@@ -6333,6 +6441,44 @@ namespace {
          * @param mixed  $value Value to set.
          */
         public function set($key, $value)
+        {
+        }
+        /**
+         * Record the session data as loaded from storage, so saving writes only the keys this request changed.
+         *
+         * @since 11.4.0
+         *
+         * @param array $data Session data as loaded from storage.
+         */
+        protected function set_loaded_session_snapshot(array $data): void
+        {
+        }
+        /**
+         * Get the session data as loaded from storage.
+         *
+         * @since 11.4.0
+         *
+         * @return array
+         */
+        protected function get_loaded_session_snapshot(): array
+        {
+        }
+        /**
+         * Make the next save overwrite the stored session, for requests that replace the whole session.
+         *
+         * @since 11.4.0
+         */
+        protected function replace_session_on_save(): void
+        {
+        }
+        /**
+         * Whether the next save should overwrite the stored session instead of merging into it.
+         *
+         * @since 11.4.0
+         *
+         * @return bool
+         */
+        protected function should_replace_session_on_save(): bool
         {
         }
         /**
@@ -10015,9 +10161,9 @@ namespace {
          * them separately -- which is what made every predefined structure revert to "Custom base".
          * See https://github.com/woocommerce/woocommerce/issues/29050.
          *
-         * Must run inside a wc_switch_to_site_locale() window: the Default base is a translated slug,
-         * and an administrator whose profile language differs from the site language would otherwise
-         * store one translation and compare against another.
+         * The Default base is a translated slug, resolved in the site locale directly so that neither
+         * an administrator's profile language nor a `locale` filter can make the save path store one
+         * translation while the comparison expects another.
          *
          * Sharing the rules is not the same as receiving identical input: the save path runs the
          * posted value through sanitize_text_field() first, which strips percent-encoded octets, so a
@@ -10313,6 +10459,18 @@ namespace {
         {
         }
         /**
+         * Apply category and brand changes through the product's CRUD properties.
+         *
+         * @since 11.4.0
+         *
+         * @param WC_Product $product Product being edited.
+         * @param array      $request_data Bulk edit request fields.
+         * @return void
+         */
+        private function apply_bulk_edit_taxonomy_changes(\WC_Product $product, array $request_data): void
+        {
+        }
+        /**
          * Update the Cost of Goods Sold value coming from a bulk edit for a product.
          *
          * @param WC_Product $product The product to update.
@@ -10381,6 +10539,43 @@ namespace {
         {
         }
         /**
+         * Fill in legacy sales data for the dashboard status widget, but only when another callback is hooked to the filter.
+         *
+         * Those callbacks were written against the legacy data, for example to adjust `report_data->net_sales`.
+         *
+         * @internal
+         * @since 11.4.0
+         *
+         * @param mixed $status_widget_reports The data to display in the status widget.
+         * @return mixed
+         */
+        public static function maybe_replace_dashboard_status_widget_reports($status_widget_reports)
+        {
+        }
+        /**
+         * Provide a legacy report to the status widget hooks, but only when another callback can receive it.
+         *
+         * That is a listener on `woocommerce_after_dashboard_status_widget`, or another callback on this filter.
+         *
+         * @internal
+         * @since 11.4.0
+         *
+         * @param mixed $reports The value passed to `woocommerce_after_dashboard_status_widget`.
+         * @return mixed
+         */
+        public static function get_status_widget_report_instance($reports)
+        {
+        }
+        /**
+         * Check whether a hook has callbacks besides the one of this class that is running it.
+         *
+         * @param string $hook_name Hook name.
+         * @return bool
+         */
+        private static function has_other_callbacks(string $hook_name): bool
+        {
+        }
+        /**
          * Register the hook handlers for integrating with orders.
          *
          * @internal
@@ -10412,6 +10607,8 @@ namespace {
         }
         /**
          * Filter handler for replacing the data of the status widget on the Dashboard page.
+         *
+         * Core only calls this when another callback is hooked to `woocommerce_dashboard_status_widget_reports`.
          *
          * @param array $status_widget_reports The data to display in the status widget.
          */
@@ -10520,6 +10717,28 @@ namespace {
          * @return mixed
          */
         public static function get_option($option_name, $default = '')
+        {
+        }
+        /**
+         * Get the stored value of a settings field.
+         *
+         * When save_fields() saves a field that sets 'field_name', it stores the value under that name, so read it from there.
+         * Fields it skips, other names, and values not stored there are read through the field ID as before.
+         *
+         * @param array $field    Field definition with 'id', 'type', 'field_name' and 'default' set.
+         * @param bool  $is_saved Whether save_fields() saves this field.
+         * @return mixed
+         */
+        private static function get_field_value($field, $is_saved)
+        {
+        }
+        /**
+         * Get the option and setting name that save_fields() stores a field name under.
+         *
+         * @param string $field_name Field name, like 'my_option' or 'my_options[enabled]'.
+         * @return array{string, string|null}|null Option and setting name, or null when save_fields() can't store the field there.
+         */
+        private static function resolve_field_name(string $field_name): ?array
         {
         }
         /**
@@ -11756,11 +11975,36 @@ namespace {
         {
         }
         /**
+         * Get the URL of the webhooks list page, with optional query arguments.
+         *
+         * Pass false to omit an argument; empty strings keep the key.
+         *
+         * @since 11.4.0
+         *
+         * @param array $args Query arguments to add to the URL.
+         * @return string
+         */
+        public static function get_list_url($args = array())
+        {
+        }
+        /**
          * Bulk delete.
          *
          * @param array $webhooks List of webhooks IDs.
          */
         public static function bulk_delete($webhooks)
+        {
+        }
+        /**
+         * Update the status of selected webhooks.
+         *
+         * @since 11.4.0
+         *
+         * @param array  $webhooks List of webhook IDs.
+         * @param string $status   New webhook status.
+         * @return int Number of webhooks updated.
+         */
+        public static function bulk_update_status($webhooks, $status)
         {
         }
         /**
@@ -12219,6 +12463,20 @@ namespace {
         {
         }
         /**
+         * Return the connect funnel id if it is valid, or an empty string otherwise.
+         *
+         * The id ties the events of one connect attempt together for analytics; it never authorizes anything.
+         *
+         * @internal
+         * @since 11.4.0
+         *
+         * @param mixed $funnel_id Candidate id.
+         * @return string
+         */
+        public static function validate_funnel_id($funnel_id): string
+        {
+        }
+        /**
          * Perform an HTTP request to the Helper API.
          *
          * @param string $endpoint The endpoint to request.
@@ -12631,6 +12889,15 @@ namespace {
         }
         /**
          * Add the hook for modifying default WPCore update notices on the plugins management page.
+         * This is for updates that need a newer WordPress than the site runs.
+         *
+         * @since 11.4.0
+         */
+        public static function setup_message_for_updates_needing_newer_wp(): void
+        {
+        }
+        /**
+         * Add the hook for modifying default WPCore update notices on the plugins management page.
          * This is for plugins without a subscription.
          */
         public static function setup_message_for_plugins_without_subscription()
@@ -12677,6 +12944,82 @@ namespace {
          * @return bool
          */
         private static function is_autoupdate_forced($data, $item)
+        {
+        }
+        /**
+         * Gets the minimum WordPress version an update needs, from an update-check product or an update offer.
+         *
+         * The value arrives from a remote response or from a filtered update offer, so anything that
+         * isn't a version number, optionally with a pre-release suffix such as -RC1, is treated as no requirement.
+         *
+         * @since 11.4.0
+         * @param array $data Update-check product data, or an update offer cast to an array.
+         * @return string The version, or an empty string when there is none.
+         */
+        private static function get_required_wp_version($data): string
+        {
+        }
+        /**
+         * Gets the WordPress version an update offer needs, when the site runs an older one.
+         *
+         * @since 11.4.0
+         * @param mixed $offer The update offer: an object for plugins, an array for themes.
+         * @return string The version the site doesn't meet, or an empty string when it meets the requirement or there is none.
+         */
+        private static function get_unmet_wp_requirement($offer): string
+        {
+        }
+        /**
+         * Skips an automatic update to a WooCommerce.com extension version that needs a newer WordPress.
+         *
+         * Core's auto-updater checks only the PHP requirement, and the single-item upgrade it runs skips
+         * the requirement check a manual update gets. Without this, an auto-update or a forced update
+         * installs a version the site can't run, and leaves it active.
+         *
+         * @since 11.4.0
+         * @param bool|null $update Whether to update the item.
+         * @param mixed     $item   The update offer.
+         * @return bool|null False when the update needs a newer WordPress, otherwise $update unchanged.
+         */
+        public static function skip_auto_update_needing_newer_wp($update, $item)
+        {
+        }
+        /**
+         * Checks whether an update offer is for a locally installed WooCommerce.com extension.
+         *
+         * @since 11.4.0
+         * @param object $item The update offer.
+         * @return bool
+         */
+        private static function is_woo_update_offer($item): bool
+        {
+        }
+        /**
+         * Runs on in_plugin_update_message-{file-name}, explains that an update needs a newer WordPress.
+         *
+         * Core's plugin update row only reads the PHP requirement, so it offers "update now" for a
+         * version that will fail to install.
+         *
+         * @since 11.4.0
+         * @param array  $plugin_data An array of plugin metadata.
+         * @param object $response    An object of metadata about the available plugin update.
+         * @return void
+         */
+        public static function display_notice_for_update_needing_newer_wp($plugin_data, $response)
+        {
+        }
+        /**
+         * Message saying an update needs a newer WordPress, telling users who can update it to do so first.
+         *
+         * The HTML version links to the WordPress Updates screen. The plain-text version is for errors,
+         * which callers may show as text.
+         *
+         * @since 11.4.0
+         * @param string $requires The minimum WordPress version the update needs.
+         * @param bool   $as_html  Whether to return HTML with a link, or plain text.
+         * @return string
+         */
+        private static function get_wp_requirement_notice(string $requires, bool $as_html = \true): string
         {
         }
         /**
@@ -13059,7 +13402,12 @@ namespace {
         }
         /**
          * Whether cached update data is recent enough to use without a new check. The cache is kept
-         * for a week so a failed check has something to fall back on, but it's only fresh for 12 hours.
+         * for a week so a failed check has something to fall back on, but it's only fresh for 11 hours.
+         *
+         * The package URLs in the response are presigned links that WooCommerce.com sets to expire
+         * 12 hours after the check, so the cache has to stop being fresh before they do. Otherwise
+         * a twice-daily update run, which starts about 12 hours after the last check, could be handed
+         * links that have just expired.
          *
          * @param array $data The cached update data.
          * @return bool
@@ -13172,6 +13520,22 @@ namespace {
          * @return false|WP_Error False to proceed with the update as normal, anything else to be returned instead of updating.
          */
         public static function block_expired_updates($reply, $package)
+        {
+        }
+        /**
+         * Runs on upgrader_pre_download, stops an update to a WooCommerce.com extension version that needs a newer WordPress.
+         *
+         * Core checks the requirement only in bulk updates. The single-item upgrade behind the "update now"
+         * link's URL skips it, and would install a version WordPress then refuses to activate.
+         *
+         * @since 11.4.0
+         * @param bool|WP_Error $reply      Whether to bail without returning the package, or an error already set.
+         * @param string        $package    The package file name or URL.
+         * @param WP_Upgrader   $upgrader   The upgrader instance.
+         * @param array         $hook_extra Extra arguments, naming the plugin or theme being updated.
+         * @return bool|WP_Error An error when the update needs a newer WordPress, otherwise $reply unchanged.
+         */
+        public static function block_update_needing_newer_wp($reply, $package = '', $upgrader = \null, $hook_extra = array())
         {
         }
     }
@@ -14340,6 +14704,11 @@ namespace {
         const WOO_UPDATE_MANAGER_DOWNLOAD_URL = 'https://woocommerce.com/product-download/woo-update-manager';
         const WOO_UPDATE_MANAGER_SLUG = 'woo-update-manager';
         /**
+         * Domains, and their subdomains, that WooCommerce.com treats as local.
+         * Keep in sync with `Site_Reachability::host_reason()` in WooCommerce.com's in-app-purchase plugin.
+         */
+        private const LOCAL_DOMAINS = array('localhost', 'local', 'test', 'lan', 'internal', 'invalid', 'example', 'home', 'localdomain', 'ddev.site', 'lndo.site');
+        /**
          * Loads the class, runs on init.
          *
          * @return void
@@ -14369,6 +14738,29 @@ namespace {
          * @return string
          */
         public static function generate_install_url(): string
+        {
+        }
+        /**
+         * Whether the URL's host is one WooCommerce.com can't reach to push an install: private or reserved IPs,
+         * single-label hosts and local development domains. Matches the check WooCommerce.com runs on its side.
+         *
+         * @internal
+         * @since 11.4.0
+         * @param string $url URL to check, usually the home URL.
+         * @return bool
+         */
+        public static function is_local_url(string $url): bool
+        {
+        }
+        /**
+         * Whether the Update Manager has to be installed by hand: the home URL is local and the helper talks to production
+         * WooCommerce.com. Pointing `woocommerce_helper_api_base` or `woo_com_base_url` at another host keeps the one-click install.
+         *
+         * @internal
+         * @since 11.4.0
+         * @return bool
+         */
+        public static function needs_manual_install(): bool
         {
         }
         /**
@@ -14412,18 +14804,6 @@ namespace {
      */
     class WC_Product_CSV_Importer_Controller
     {
-        /**
-         * Number of temporary products deleted per query when cleaning up after an import.
-         */
-        private const CLEANUP_BATCH_SIZE = 100;
-        /**
-         * Status the importer gives the temporary products it creates for unresolved references.
-         */
-        private const CLEANUP_PLACEHOLDER_STATUS = 'importing';
-        /**
-         * Status a temporary product is moved to once cleanup has claimed it for deletion.
-         */
-        private const CLEANUP_CLAIMED_STATUS = 'importing-cleanup';
         /**
          * Prefix of the AJAX position that runs, and resumes, the cleanup phase.
          */
@@ -14573,15 +14953,6 @@ namespace {
         {
         }
         /**
-         * Remove temporary products and mapping data left by the importer.
-         *
-         * @param int $cursor Highest placeholder ID earlier cleanup requests have examined.
-         * @return int|null ID to resume from, or null once no placeholders are left.
-         */
-        private static function cleanup_after_import(int $cursor = 0): ?int
-        {
-        }
-        /**
          * Run one bounded pass of the post-import cleanup and tell the client where to resume.
          *
          * The cursor only ever skips placeholders forward, and the queries it feeds match nothing
@@ -14590,40 +14961,6 @@ namespace {
          * @param int $cursor Highest placeholder ID earlier cleanup requests have examined.
          */
         private static function dispatch_ajax_cleanup(int $cursor): void
-        {
-        }
-        /**
-         * Release temporary products a cleanup request claimed but did not live to delete.
-         *
-         * A fatal inside the delete lifecycle leaves the claimed status behind, and the importer only
-         * recognises a placeholder by the status it was created with, so the CSV row owning that SKU
-         * would be skipped as an existing product. Healing at the start of a run keeps that contained.
-         */
-        private static function release_stranded_cleanup_claims(): void
-        {
-        }
-        /**
-         * Remove temporary mappings between CSV IDs and imported products.
-         *
-         * The last import batch clears them so a run abandoned during cleanup leaves none behind.
-         * Markers from a run abandoned earlier are kept so a retry of the same file skips rows already imported.
-         * Concurrent imports are unsupported: markers and placeholder cleanup are shared site-wide.
-         */
-        private static function delete_original_id_markers(): void
-        {
-        }
-        /**
-         * Claim one importer placeholder and delete it only if the claim succeeded.
-         *
-         * Reading the status from the object cache cannot decide this: a process that completes a
-         * placeholder does not invalidate this process's cache, so a published product would still
-         * look like a placeholder and be force deleted. The guarded UPDATE makes the status check
-         * atomic instead, the way ActionScheduler_DBStore::claim_actions() claims actions, and runs
-         * per post so a placeholder completed while the batch is being deleted is still protected.
-         *
-         * @param int $post_id Candidate post ID.
-         */
-        private static function delete_claimed_placeholder(int $post_id): void
         {
         }
         /**
@@ -15634,6 +15971,35 @@ namespace {
         {
         }
         /**
+         * Render the catalog visibility filter for the list table.
+         *
+         * @since 11.4.0
+         */
+        private function render_products_catalog_visibility_filter(): void
+        {
+        }
+        /**
+         * Get the catalog visibility the merchant picked in the filter.
+         *
+         * Returns an empty string when the request has no value or an unknown value. The list then shows all products.
+         *
+         * @return string
+         */
+        private function get_requested_catalog_visibility(): string
+        {
+        }
+        /**
+         * Get the catalog visibility options the filter can list products by.
+         *
+         * Keeps the labels and removals from the woocommerce_product_visibility_options filter, but drops values that
+         * extensions add. The product data store only saves the four core values, so the query cannot match any other value.
+         *
+         * @return array<string, string> Option labels keyed by catalog visibility value.
+         */
+        private function get_catalog_visibility_filter_options(): array
+        {
+        }
+        /**
          * Search by SKU or ID for products.
          *
          * @deprecated 4.4.0 Logic moved to query_filters.
@@ -16331,6 +16697,25 @@ namespace {
          * @param WP_Post|WC_Order $post Post or order object.
          */
         public static function output($post)
+        {
+        }
+        /**
+         * Get a page of notes and its pagination details.
+         *
+         * @since 11.3.0
+         * @param int $order_id Order ID.
+         * @param int $page     Requested page.
+         * @return array
+         */
+        public static function get_page(int $order_id, int $page = 1): array
+        {
+        }
+        /**
+         * Render a page of notes for an authenticated AJAX request.
+         *
+         * @since 11.3.0
+         */
+        public static function get_order_notes(): void
         {
         }
     }
@@ -19484,6 +19869,15 @@ namespace {
          * @return void
          */
         public static function add_order_note()
+        {
+        }
+        /**
+         * Get a rendered page of order notes via AJAX.
+         *
+         * @since 11.3.0
+         * @return void
+         */
+        public static function get_order_notes()
         {
         }
         /**
@@ -23607,6 +24001,19 @@ namespace {
          */
         private const SHIPPING_FIELDS_EXCLUDED_FROM_META = array('shipping_method', 'shipping_total', 'shipping_tax');
         /**
+         * Error code create_order() returns when the submit repeats one for an order that moved past payment.
+         *
+         * @var string
+         */
+        private const ORDER_ALREADY_PLACED_ERROR = 'checkout-order-already-placed';
+        /**
+         * Shipping address fields that checkout.js fills with the billing address while "Ship to a different address?" is
+         * unticked. WC_AJAX::update_order_review() stores them on the session customer.
+         *
+         * @var string[]
+         */
+        private const SHIPPING_FIELDS_COPIED_FROM_BILLING = array('country', 'state', 'postcode', 'city', 'address_1', 'address_2');
+        /**
          * The single instance of the class.
          *
          * @var WC_Checkout|null
@@ -23625,11 +24032,38 @@ namespace {
          */
         protected $legacy_posted_data = array();
         /**
-         * Caches customer object. @see get_value.
+         * Caches customer object.
+         *
+         * @see WC_Checkout::get_value()
          *
          * @var WC_Customer
          */
         private $logged_in_customer = \null;
+        /**
+         * Caches the logged-in customer as saved to their account, without session changes.
+         *
+         * @see WC_Checkout::get_saved_customer_for_shipping_field()
+         *
+         * @var WC_Customer|null
+         */
+        private $saved_customer = \null;
+        /**
+         * Order item types that set_data_from_cart() creates from the cart.
+         *
+         * @var string[]
+         */
+        private const CART_ORDER_ITEM_TYPES = array(\Automattic\WooCommerce\Enums\OrderItemType::LINE_ITEM, \Automattic\WooCommerce\Enums\OrderItemType::FEE, \Automattic\WooCommerce\Enums\OrderItemType::SHIPPING, \Automattic\WooCommerce\Enums\OrderItemType::TAX, \Automattic\WooCommerce\Enums\OrderItemType::COUPON);
+        /**
+         * Order meta that stores a hash of each cart section and a fingerprint of each item the cart created, so a resumed
+         * order can keep the items that haven't changed since checkout.
+         */
+        private const CART_ORDER_ITEMS_SNAPSHOT_META_KEY = '_cart_order_items_snapshot';
+        /**
+         * Item types that create_order() kept on a resumed order, so set_data_from_cart() doesn't add them again.
+         *
+         * @var string[]
+         */
+        private $kept_order_item_types = array();
         /**
          * Gets the main WC_Checkout Instance.
          *
@@ -23756,6 +24190,89 @@ namespace {
          * @throws Exception When unable to create order.
          */
         public function set_data_from_cart(&$order)
+        {
+        }
+        /**
+         * Whether callbacks require the original item creation and removal hooks on a checkout retry.
+         *
+         * @return bool
+         */
+        private function has_order_item_callbacks(): bool
+        {
+        }
+        /**
+         * Whether set_data_from_cart() should add items of a type, or keep the ones create_order() kept on a resumed order.
+         *
+         * @param string $item_type Order item type.
+         * @return bool
+         */
+        private function should_add_order_items(string $item_type): bool
+        {
+        }
+        /**
+         * Hashes each cart section that creates an order item type, using the Store API's cart hashes for fees, taxes and
+         * coupons. Line items hash the cart's contents instead of the filterable cart hash, and shipping hashes the filtered
+         * rate values that create_order_shipping_lines() copies, so filters can't hide a change to either.
+         *
+         * @return array<string, string> Hashes keyed by order item type.
+         */
+        private function get_cart_section_hashes(): array
+        {
+        }
+        /**
+         * Builds the snapshot create_order() stores: the cart section hashes, and a fingerprint of each item the cart created,
+         * read back from the saved order. An item that wasn't saved, or that an extension changed in
+         * woocommerce_checkout_create_order, gets an empty fingerprint, so its type is rebuilt on resume.
+         *
+         * @param WC_Abstract_Order     $persisted_order  The order, read again after it was saved.
+         * @param array[]               $cart_order_items Each item set_data_from_cart() added or kept, with its fingerprint before the hook.
+         * @param array<string, string> $cart_hashes      Hashes from get_cart_section_hashes().
+         * @return array{hashes: array<string, string>, items: array<string, array<int, string>>}
+         */
+        private function get_cart_order_items_snapshot(\WC_Abstract_Order $persisted_order, array $cart_order_items, array $cart_hashes): array
+        {
+        }
+        /**
+         * Hashes an item's stored amounts and properties. Names and meta are left out, so renaming an item or adding meta
+         * to it, as gateways do, doesn't count as a change.
+         *
+         * @param WC_Order_Item $item The order item.
+         * @return string
+         */
+        private function get_order_item_fingerprint(\WC_Order_Item $item): string
+        {
+        }
+        /**
+         * Sorts an array's keys at every level, since saving an item can reorder nested keys such as its taxes.
+         *
+         * @param array $data The array to sort.
+         * @return array
+         */
+        private function sort_keys_recursively(array $data): array
+        {
+        }
+        /**
+         * Removes the items of a resumed order that changed, and returns the item types it kept.
+         *
+         * A type is kept when its cart section hash matches the snapshot and every item the cart created is still there with
+         * the same fingerprint. Other items of a kept type, such as ones extensions add at checkout, are removed so they
+         * aren't duplicated.
+         *
+         * @param WC_Order              $order       The resumed order.
+         * @param array<string, string> $cart_hashes Hashes from get_cart_section_hashes().
+         * @return string[] The kept item types.
+         */
+        private function remove_changed_order_items(\WC_Order $order, array $cart_hashes): array
+        {
+        }
+        /**
+         * Whether every item in the snapshot is still on the order with the same fingerprint.
+         *
+         * @param WC_Order_Item[]    $order_items    The order's items of one type, keyed by ID.
+         * @param array<int, string> $snapshot_items Fingerprints of the items the cart created, keyed by ID.
+         * @return bool
+         */
+        private function order_items_match_snapshot(array $order_items, array $snapshot_items): bool
         {
         }
         /**
@@ -23913,6 +24430,41 @@ namespace {
         {
         }
         /**
+         * Answer a repeat submit for an order that already moved past payment.
+         *
+         * The shopper is sent to the order received page, where wc_clear_cart_after_payment()
+         * empties the cart the gateway left behind, instead of being charged for a second order.
+         *
+         * @since 11.4.0
+         * @param WC_Order $order The order the session was awaiting payment for.
+         */
+        protected function send_repeat_submit_response(\WC_Order $order): void
+        {
+        }
+        /**
+         * Record a failure raised after the gateway moved the order on and send the shopper to the order received page.
+         *
+         * Reporting a failure would send them back to place the order again, and every retry
+         * pays for another order. PaymentRecovery empties the cart rather than leaving it to the
+         * received page: after payment_complete() nothing in the session points at the order, so
+         * if the shopper never lands there, a submit from the still-open form would build a new one.
+         *
+         * @since 11.4.0
+         * @param WC_Order  $order The order, re-read after the failure.
+         * @param Throwable $error The failure raised after the gateway ran.
+         */
+        protected function recover_order_that_moved_past_payment(\WC_Order $order, \Throwable $error): void
+        {
+        }
+        /**
+         * End the request by sending the shopper to the order received page: a redirect for the form post, JSON for the checkout JS.
+         *
+         * @param WC_Order $order Order object.
+         */
+        private function send_order_received_response(\WC_Order $order): void
+        {
+        }
+        /**
          * Create a new customer account if needed.
          *
          * @throws Exception When not able to create customer.
@@ -23931,6 +24483,7 @@ namespace {
          * Process the checkout after the confirm order button is pressed.
          *
          * @throws Exception When validation fails.
+         * @throws Throwable When a gateway fails before it moved the order on; only an Error escapes, as before, since an Exception is caught below.
          */
         public function process_checkout()
         {
@@ -23952,6 +24505,19 @@ namespace {
          * @return string The default value.
          */
         public function get_value($input)
+        {
+        }
+        /**
+         * Get the saved customer to prefill a shipping field from, when the session's shipping address is the billing copy.
+         *
+         * Prefilling from that copy would hide the shipping address saved to the account. Once the copy is detected, every
+         * shipping field comes from the saved record, so the name and address shown belong together. A session address that
+         * differs from billing still wins; one the customer typed to match billing looks the same as the copy.
+         *
+         * @param string $input Name of the input we want to grab data for, e.g. shipping_city.
+         * @return WC_Customer|null The customer as saved to their account, or null to read the session.
+         */
+        private function get_saved_customer_for_shipping_field($input): ?\WC_Customer
         {
         }
     }
@@ -24144,9 +24710,24 @@ namespace {
         /**
          * Ensure product average rating and review count is kept up to date.
          *
+         * @deprecated 11.4.0
+         *
          * @param int $post_id Post ID.
+         * @return void
          */
         public static function clear_transients($post_id)
+        {
+        }
+        /**
+         * Ensure product average rating and review count is kept up to date (the logic is subject of change; no BC guarantees).
+         *
+         * @internal
+         * @since 11.4.0
+         *
+         * @param int $post_id Post ID.
+         * @return void
+         */
+        public static function maybe_update_product_average_rating($post_id)
         {
         }
         /**
@@ -24322,6 +24903,32 @@ namespace {
          * @param int $comment_post_id Post ID.
          */
         public static function validate_product_review_verified_owners($comment_post_id)
+        {
+        }
+        /**
+         * Apply the verified-owner rule to product comments that skip the review form, such as REST and XML-RPC.
+         *
+         * Review-type comments are skipped: only the review form, checked above, and WooCommerce's own review
+         * endpoints create them. REST refuses other comment types and XML-RPC sends none.
+         *
+         * @internal
+         *
+         * @param int|string|WP_Error $approved     Approval status, or an error from an earlier check.
+         * @param array               $comment_data Comment data.
+         * @return int|string|WP_Error
+         */
+        public static function handle_pre_comment_approved($approved, $comment_data)
+        {
+        }
+        /**
+         * Whether the "verified owners" review setting stops the current user from commenting on a product.
+         *
+         * Checks the logged-in user, never the author name or email sent with the comment.
+         *
+         * @param int $post_id Post ID.
+         * @return bool
+         */
+        private static function is_review_blocked_for_current_user(int $post_id): bool
         {
         }
         /**
@@ -27812,7 +28419,7 @@ namespace {
          * A `woocommerce_coupons_enabled` callback that returns true keeps them valid, as on the apply paths. One that
          * returns false while the setting is on (e.g. to hide the coupon form on a page) doesn't remove applied coupons.
          *
-         * @since  11.3.1
+         * @since  11.4.0
          * @throws Exception Error message.
          * @return bool
          */
@@ -28334,7 +28941,6 @@ namespace {
          * @param bool                     $defer           If tracking the download should be deferred.
          *
          * @return void
-         * @throws Exception If the active version of Action Scheduler is less than 3.6.0.
          *
          * @internal For exclusive usage of WooCommerce core, backwards compatibility not guaranteed.
          */
@@ -28891,6 +29497,85 @@ namespace {
         {
         }
         /**
+         * Apply an address field's validation rules to a value, adding an error notice for each rule it fails.
+         *
+         * @param mixed $value   Field value.
+         * @param array $field   Field definition from WC_Countries::get_address_fields().
+         * @param mixed $country Country code of the address.
+         * @return mixed The value, formatted by the postcode, phone and email rules.
+         */
+        private static function validate_address_field_value($value, $field, $country)
+        {
+        }
+        /**
+         * Get the URL that copies the customer's other saved address into an empty address type.
+         *
+         * @since 11.4.0
+         *
+         * @param string $address_type Address type to copy into; 'billing' or 'shipping'.
+         * @return string
+         */
+        public static function get_copy_address_url($address_type)
+        {
+        }
+        /**
+         * Get the address type to fill an empty edit address form from, after a copy that couldn't be saved as is.
+         *
+         * Nothing is saved until the customer submits the form, which has its own nonce, and it only shows the
+         * current customer's own addresses, so this read-only request needs no nonce.
+         *
+         * @since 11.4.0
+         * @internal For use by WooCommerce only.
+         *
+         * @param string $address_type Address type being edited; 'billing' or 'shipping'.
+         * @return string The other address type, or an empty string when the form keeps its saved values.
+         */
+        public static function get_copy_address_form_source($address_type)
+        {
+        }
+        /**
+         * Check that a copied address's country is available for the address type it is copied into.
+         *
+         * @param string $target_type Address type being filled.
+         * @param string $country     Country code of the copied address.
+         * @return bool
+         */
+        private static function is_copy_address_country_allowed(string $target_type, string $country): bool
+        {
+        }
+        /**
+         * Get the address type that a copy into the given address type reads from.
+         *
+         * @param mixed $target_type Address type being filled.
+         * @return string 'shipping' for 'billing', 'billing' for 'shipping', or an empty string for any other value.
+         */
+        private static function get_copy_address_source_type($target_type): string
+        {
+        }
+        /**
+         * Check that the target address is empty and the source address is saved, so a copy can't overwrite an address.
+         *
+         * @param string $target_type Address type being filled.
+         * @param string $source_type Address type being copied.
+         * @param int    $user_id     Customer ID.
+         * @return bool
+         */
+        private static function can_copy_address(string $target_type, string $source_type, int $user_id): bool
+        {
+        }
+        /**
+         * Copy the saved billing address into an empty shipping address, or vice versa, from the My Account addresses page.
+         *
+         * The target address is only written when it has not been set up yet, so a stale link cannot overwrite an address.
+         *
+         * @since 11.4.0
+         *
+         * @return void
+         */
+        public static function copy_address()
+        {
+        }
+        /**
          * Save the password/account details and redirect back to the my account page.
          */
         public static function save_account_details()
@@ -28935,6 +29620,42 @@ namespace {
         {
         }
         /**
+         * Get the URL to return to after a cart item is removed or restored: the referring page, or the requested page when there is no referer.
+         *
+         * Callers strip the action arguments from it. The requested page can be a cart shortcode page other than the configured cart page.
+         *
+         * @since 11.4.0
+         *
+         * @return string
+         */
+        private static function get_cart_action_redirect_base(): string
+        {
+        }
+        /**
+         * Get the requested path and query string, starting with a single slash.
+         *
+         * A request path such as //example.com/cart/ would otherwise read as a URL on another host. wp_safe_redirect() would reject it, but send the shopper to the admin URL instead of the page they asked for.
+         *
+         * @since 11.4.0
+         *
+         * @return string
+         */
+        private static function get_requested_path(): string
+        {
+        }
+        /**
+         * Redirect a cart page request that carries a remove or undo link with an invalid or expired nonce to the same URL without the link's arguments.
+         *
+         * Hooked to template_redirect by update_cart_action() only when it rejects such a link.
+         *
+         * @internal
+         *
+         * @since 11.4.0
+         */
+        public static function redirect_invalid_cart_item_link(): void
+        {
+        }
+        /**
          * Place a previous order again.
          *
          * @deprecated 3.5.0 Logic moved to cart session handling.
@@ -28969,6 +29690,21 @@ namespace {
          * @param bool $url (default: false) URL to redirect to.
          */
         public static function add_to_cart_action($url = \false)
+        {
+        }
+        /**
+         * Remove add-to-cart from WordPress's canonical redirect, since add_to_cart_action() has already added the product.
+         *
+         * Redirects to another host (www vs non-www), or from HTTPS to HTTP, keep it, because the cart session cookie may not carry across.
+         *
+         * @since 11.4.0
+         * @internal
+         *
+         * @param string|false $redirect_url  The canonical redirect URL.
+         * @param string       $requested_url The requested URL.
+         * @return string|false The redirect URL.
+         */
+        public static function remove_add_to_cart_from_canonical_redirect($redirect_url, $requested_url = '')
         {
         }
         /**
@@ -29811,10 +30547,12 @@ namespace {
         private static $db_updates = array('2.0.0' => array('wc_update_200_file_paths', 'wc_update_200_permalinks', 'wc_update_200_subcat_display', 'wc_update_200_taxrates', 'wc_update_200_line_items', 'wc_update_200_images', 'wc_update_200_db_version'), '2.0.9' => array('wc_update_209_brazillian_state', 'wc_update_209_db_version'), '2.1.0' => array('wc_update_210_remove_pages', 'wc_update_210_file_paths', 'wc_update_210_db_version'), '2.2.0' => array('wc_update_220_shipping', 'wc_update_220_order_status', 'wc_update_220_variations', 'wc_update_220_attributes', 'wc_update_220_db_version'), '2.3.0' => array('wc_update_230_options', 'wc_update_230_db_version'), '2.4.0' => array('wc_update_240_options', 'wc_update_240_shipping_methods', 'wc_update_240_api_keys', 'wc_update_240_refunds', 'wc_update_240_db_version'), '2.4.1' => array('wc_update_241_variations', 'wc_update_241_db_version'), '2.5.0' => array('wc_update_250_currency', 'wc_update_250_db_version'), '2.6.0' => array('wc_update_260_options', 'wc_update_260_termmeta', 'wc_update_260_zones', 'wc_update_260_zone_methods', 'wc_update_260_refunds', 'wc_update_260_db_version'), '3.0.0' => array('wc_update_300_grouped_products', 'wc_update_300_settings', 'wc_update_300_product_visibility', 'wc_update_300_db_version'), '3.1.0' => array('wc_update_310_downloadable_products', 'wc_update_310_old_comments', 'wc_update_310_db_version'), '3.1.2' => array('wc_update_312_shop_manager_capabilities', 'wc_update_312_db_version'), '3.2.0' => array('wc_update_320_mexican_states', 'wc_update_320_db_version'), '3.3.0' => array('wc_update_330_image_options', 'wc_update_330_webhooks', 'wc_update_330_product_stock_status', 'wc_update_330_set_default_product_cat', 'wc_update_330_clear_transients', 'wc_update_330_set_paypal_sandbox_credentials', 'wc_update_330_db_version'), '3.4.0' => array('wc_update_340_states', 'wc_update_340_state', 'wc_update_340_last_active', 'wc_update_340_db_version'), '3.4.3' => array('wc_update_343_cleanup_foreign_keys', 'wc_update_343_db_version'), '3.4.4' => array('wc_update_344_recreate_roles', 'wc_update_344_db_version'), '3.5.0' => array('wc_update_350_reviews_comment_type', 'wc_update_350_db_version'), '3.5.2' => array('wc_update_352_drop_download_log_fk'), '3.5.4' => array('wc_update_354_modify_shop_manager_caps', 'wc_update_354_db_version'), '3.6.0' => array('wc_update_360_product_lookup_tables', 'wc_update_360_term_meta', 'wc_update_360_downloadable_product_permissions_index', 'wc_update_360_db_version'), '3.7.0' => array('wc_update_370_tax_rate_classes', 'wc_update_370_mro_std_currency', 'wc_update_370_db_version'), '3.9.0' => array('wc_update_390_move_maxmind_database', 'wc_update_390_change_geolocation_database_update_cron', 'wc_update_390_db_version'), '4.0.0' => array('wc_update_product_lookup_tables', 'wc_update_400_increase_size_of_column', 'wc_update_400_reset_action_scheduler_migration_status', 'wc_admin_update_0201_order_status_index', 'wc_admin_update_0230_rename_gross_total', 'wc_admin_update_0251_remove_unsnooze_action', 'wc_update_400_db_version'), '4.4.0' => array('wc_update_440_insert_attribute_terms_for_variable_products', 'wc_admin_update_110_remove_facebook_note', 'wc_admin_update_130_remove_dismiss_action_from_tracking_opt_in_note', 'wc_update_440_db_version'), '4.5.0' => array('wc_update_450_sanitize_coupons_code', 'wc_update_450_db_version'), '5.0.0' => array('wc_update_500_fix_product_review_count', 'wc_admin_update_160_remove_facebook_note', 'wc_admin_update_170_homescreen_layout', 'wc_update_500_db_version'), '5.6.0' => array('wc_update_560_create_refund_returns_page', 'wc_update_560_db_version'), '6.0.0' => array('wc_update_600_migrate_rate_limit_options', 'wc_admin_update_270_delete_report_downloads', 'wc_admin_update_271_update_task_list_options', 'wc_admin_update_280_order_status', 'wc_admin_update_290_update_apperance_task_option', 'wc_admin_update_290_delete_default_homepage_layout_option', 'wc_update_600_db_version'), '6.3.0' => array('wc_update_630_create_product_attributes_lookup_table', 'wc_admin_update_300_update_is_read_from_last_read', 'wc_update_630_db_version'), '6.4.0' => array('wc_update_640_add_primary_key_to_product_attributes_lookup_table', 'wc_admin_update_340_remove_is_primary_from_note_action', 'wc_update_640_db_version'), '6.5.0' => array('wc_update_650_approved_download_directories'), '6.5.1' => array('wc_update_651_approved_download_directories'), '6.7.0' => array('wc_update_670_purge_comments_count_cache', 'wc_update_670_delete_deprecated_remote_inbox_notifications_option'), '7.0.0' => array('wc_update_700_remove_download_log_fk', 'wc_update_700_remove_recommended_marketing_plugins_transient'), '7.2.1' => array('wc_update_721_adjust_new_zealand_states', 'wc_update_721_adjust_ukraine_states'), '7.2.2' => array('wc_update_722_adjust_new_zealand_states', 'wc_update_722_adjust_ukraine_states'), '7.5.0' => array('wc_update_750_add_columns_to_order_stats_table', 'wc_update_750_disable_new_product_management_experience'), '7.7.0' => array('wc_update_770_remove_multichannel_marketing_feature_options'), '7.9.0' => array('wc_update_790_blockified_product_grid_block'), '8.1.0' => array('wc_update_810_migrate_transactional_metadata_for_hpos'), '8.3.0' => array('wc_update_830_rename_checkout_template', 'wc_update_830_rename_cart_template'), '8.6.0' => array('wc_update_860_remove_recommended_marketing_plugins_transient'), '8.7.0' => array('wc_update_870_prevent_listing_of_transient_files_directory'), '8.9.0' => array('wc_update_890_update_connect_to_woocommerce_note', 'wc_update_890_update_paypal_standard_load_eligibility'), '8.9.1' => array('wc_update_891_create_plugin_autoinstall_history_option'), '9.1.0' => array('wc_update_910_add_launch_your_store_tour_option', 'wc_update_910_remove_obsolete_user_meta'), '9.2.0' => array('wc_update_920_add_wc_hooked_blocks_version_option'), '9.3.0' => array('wc_update_930_add_woocommerce_coming_soon_option', 'wc_update_930_migrate_user_meta_for_launch_your_store_tour'), '9.4.0' => array('wc_update_940_add_phone_to_order_address_fts_index', 'wc_update_940_remove_help_panel_highlight_shown'), '9.5.0' => array('wc_update_950_tracking_option_autoload'), '9.6.1' => array('wc_update_961_migrate_default_email_base_color'), '9.8.0' => array('wc_update_980_remove_order_attribution_install_banner_dismissed_option'), '9.8.5' => array('wc_update_985_enable_new_payments_settings_page_feature'), '9.9.0' => array('wc_update_990_remove_wc_count_comments_transient', 'wc_update_990_remove_email_notes'), '10.0.0' => array('wc_update_1000_multisite_visibility_setting', 'wc_update_1000_remove_patterns_toolkit_transient'), '10.2.0' => array('wc_update_1020_add_old_refunded_order_items_to_product_lookup_table'), '10.3.0' => array('wc_update_1030_add_comments_date_type_index'), '10.4.0' => array('wc_update_1040_add_idx_date_paid_status_parent', 'wc_update_1040_cleanup_legacy_ptk_patterns_fetching'), '10.5.0' => array('wc_update_1050_migrate_brand_permalink_setting', 'wc_update_1050_enable_autoload_options', 'wc_update_1050_add_idx_user_email', 'wc_update_1050_remove_deprecated_marketplace_option'), '10.6.0' => array('wc_update_1060_add_woo_idx_comment_approved_type_index'), '10.7.0' => array('wc_update_1070_disable_hpos_sync_on_read'), '10.8.0' => array('wc_update_1080_migrate_analytics_import_option', 'wc_update_1080_backfill_email_template_sync_meta'), '10.8.0-2' => array('wc_update_10802_restore_orders_meta_key_value_index'), '10.9.0' => array('wc_update_1090_remove_task_list_reminder_bar_hidden_option'), '10.9.2' => array('wc_update_10902_remove_deprecated_push_notifications_option'), '11.0.0' => array('wc_update_1100_enable_point_of_sale_feature'), '11.1.0' => array('wc_update_1110_delete_dashboard_outofstock_count_transient', 'wc_update_1110_cleanup_block_email_posts', 'wc_update_1110_flush_product_count_cache'), '11.1.0-1' => array('wc_update_11101_remove_deprecated_variation_gallery_option'), '11.2.0' => array('wc_update_1120_remove_abandoned_cart_recovery', 'wc_update_1120_migrate_stock_notifications_alpha_constant', 'wc_update_1120_delete_surface_cart_checkout_note', 'wc_update_1120_cleanup_inherited_variation_images', 'wc_update_11201_migrate_tax_lookup_order_items', 'wc_update_11201_invalidate_analytics_reports_cache', 'wc_update_11202_reset_refund_returning_customer_markers', 'wc_update_11203_normalize_stock_notification_emails'), '11.2.0-1' => array(
             // Run again to cancel all pattern fetch jobs now that scheduling is disabled.
             'wc_update_1040_cleanup_legacy_ptk_patterns_fetching',
-        ), '11.2.2' => array('wc_update_1122_remove_objects_from_default_attributes'), '11.3.0' => array('wc_update_1130_set_legacy_variation_price_hash_option', 'wc_update_1130_delete_unpublished_variation_lookup_rows', 'wc_update_1130_split_tax_lookup_taxable_amount', 'wc_update_1130_delete_stock_notification_sync_notice_option', 'wc_update_1130_backfill_order_stats_payment_method'), '11.3.0-1' => array(
+        ), '11.2.2' => array('wc_update_1122_remove_objects_from_default_attributes'), '11.3.0' => array('wc_update_1130_set_legacy_variation_price_hash_option', 'wc_update_1130_delete_unpublished_variation_lookup_rows', 'wc_update_1130_split_tax_lookup_taxable_amount', 'wc_update_1130_delete_stock_notification_sync_notice_option', 'wc_update_1130_backfill_order_stats_payment_method'), '11.3.1' => array('wc_update_1131_redact_deferred_customer_passwords', 'wc_update_1131_invalidate_postcode_match_caches'), '11.4.0' => array(
+            'wc_update_1140_re_enable_autoload_options',
+            'wc_update_1140_add_mpn_to_product_lookup_table',
             // Run again for stores whose database was already at 11.3.0 or later, as they skip the 11.2.2 key.
             'wc_update_1122_remove_objects_from_default_attributes',
-        ), '11.3.1' => array('wc_update_1131_redact_deferred_customer_passwords', 'wc_update_1131_invalidate_postcode_match_caches'));
+        ));
         /**
          * Option name used to track new installations of WooCommerce.
          *
@@ -30249,6 +30987,17 @@ namespace {
          * @return void
          */
         public static function disable_legacy_variation_price_hash_for_newly_installed(): void
+        {
+        }
+        /**
+         * Turn on AI shopping (the UCP feature) for new stores, whether or not its required steps pass.
+         * Existing stores keep their setting, and a value set before this runs is kept.
+         *
+         * @since 11.4.0
+         *
+         * @return void
+         */
+        public static function enable_ai_shopping_for_newly_installed(): void
         {
         }
         /**
@@ -31180,7 +31929,7 @@ namespace {
         /**
          * Get order item.
          *
-         * @param int $item_id Order item ID to get.
+         * @param int|string $item_id Order item ID, or numeric string ID, to get.
          * @return WC_Order_Item|false if not found
          */
         public static function get_order_item($item_id = 0)
@@ -34053,7 +34802,7 @@ namespace {
         /**
          * Set the payment method.
          *
-         * @param string $payment_method Supports WC_Payment_Gateway for bw compatibility with < 3.0.
+         * @param string|WC_Payment_Gateway $payment_method Gateway id, or a gateway object (also sets the title).
          * @throws WC_Data_Exception Throws exception when invalid data is found.
          * @return void
          */
@@ -34361,11 +35110,11 @@ namespace {
         /**
          * Adds a note (comment) to the order. Order must exist.
          *
-         * @param  string $note              Note to add.
-         * @param  int    $is_customer_note  Is this a note for the customer?.
-         * @param  bool   $added_by_user     Was the note added by a user?.
-         * @param  array  $meta_data         Optional meta data to add to the note. Key value pairs.
-         * @return int                       Comment ID.
+         * @param  string   $note              Note to add.
+         * @param  int|bool $is_customer_note  Is this a note for the customer?.
+         * @param  bool     $added_by_user     Was the note added by a user?.
+         * @param  array    $meta_data         Optional meta data to add to the note. Key value pairs.
+         * @return int                         Comment ID.
          */
         public function add_order_note($note, $is_customer_note = 0, $added_by_user = \false, $meta_data = array())
         {
@@ -34764,6 +35513,13 @@ namespace {
         }
         /**
          * Set the current, active gateway.
+         *
+         * The shopper's session choice wins while it is in `$gateways`; otherwise the default from
+         * PaymentUtils::get_shortcode_checkout_payment_method(), which runs the `woocommerce_default_payment_method`
+         * filter and falls back to the first of `$gateways`. An empty answer leaves no gateway current.
+         * WooCommerce's own answer can name a gateway that isn't in `$gateways`, for example a saved card's
+         * gateway that isn't available for this cart; the first of `$gateways` is current then, as before.
+         * Without a session the first of `$gateways` is current and the filter isn't asked, as before.
          *
          * @param array $gateways Available payment gateways.
          */
@@ -35478,6 +36234,28 @@ namespace {
          * Register core taxonomies.
          */
         public static function register_taxonomies()
+        {
+        }
+        /**
+         * Register one attribute taxonomy. Init and refresh_attribute_taxonomy() both use this.
+         *
+         * @param stdClass   $tax        Attribute row from wc_get_attribute_taxonomies().
+         * @param array|null $permalinks Permalink structure, so a loop reads it only once.
+         * @return void
+         */
+        private static function register_attribute_taxonomy($tax, ?array $permalinks = \null): void
+        {
+        }
+        /**
+         * Register a saved attribute's taxonomy again in this request. Does nothing before init registers taxonomies.
+         *
+         * @internal
+         *
+         * @since 11.4.0
+         * @param int $attribute_id Attribute ID.
+         * @return void
+         */
+        public static function refresh_attribute_taxonomy(int $attribute_id): void
         {
         }
         /**
@@ -38153,6 +38931,19 @@ namespace {
         {
         }
         /**
+         * Get a price filter from the query string. A blank value, as sent by an empty form field, means no limit.
+         *
+         * @internal
+         *
+         * @since 11.4.0
+         *
+         * @param string $key Either 'min_price' or 'max_price'.
+         * @return float|null The price, or null when there is no limit.
+         */
+        public static function get_price_filter($key)
+        {
+        }
+        /**
          * Get an array of attributes and terms selected with the layered nav widget.
          *
          * @return array
@@ -40512,6 +41303,12 @@ namespace {
          */
         private $_data = array();
         /**
+         * Product IDs whose structured data has been stored.
+         *
+         * @var array
+         */
+        private $generated_product_ids = array();
+        /**
          * Constructor.
          */
         public function __construct()
@@ -40613,6 +41410,15 @@ namespace {
         {
         }
         /**
+         * Get structured data for usable uploaded gallery videos.
+         *
+         * @param WC_Product $product Product data.
+         * @return array Video data.
+         */
+        private function get_product_gallery_video_data($product)
+        {
+        }
+        /**
          * Generates Review structured data.
          *
          * Hooked into `woocommerce_review_meta` action hook.
@@ -40633,7 +41439,7 @@ namespace {
         {
         }
         /**
-         * Generates link-only return-policy data on the selected public policy page.
+         * Generates link-only return-policy data on product pages and the selected public policy page.
          *
          * Hooked into `wp_footer` before structured data is output, so it cannot leak into order emails.
          *
@@ -40694,6 +41500,16 @@ namespace {
          * @return WC_Product_Variation|null The selected variation, or null when not uniquely identified.
          */
         private function get_selected_variation($product)
+        {
+        }
+        /**
+         * Get a checkout link for a simple product or selected variation.
+         *
+         * @param WC_Product                $product   Product shown on the page.
+         * @param WC_Product_Variation|null $variation Selected variation, if any.
+         * @return string|null Checkout URL, or null if it cannot be represented.
+         */
+        private function get_product_checkout_url($product, $variation)
         {
         }
         /**
@@ -42108,6 +42924,12 @@ namespace {
          */
         protected $processed = array();
         /**
+         * ID of the site that was current when the webhook's hooks were added.
+         *
+         * @var int
+         */
+        protected $enqueued_blog_id = 0;
+        /**
          * Stores webhook data.
          *
          * @var array
@@ -42317,6 +43139,7 @@ namespace {
          * non-2xx response.
          *
          * @since 2.2.0
+         * @return void
          */
         private function failed_delivery()
         {
@@ -42684,7 +43507,7 @@ namespace {
          *
          * @var string
          */
-        public $version = '11.3.2';
+        public $version = '11.4.1';
         /**
          * WooCommerce Schema version.
          *
@@ -42692,7 +43515,7 @@ namespace {
          *
          * @var string
          */
-        public $db_version = '920';
+        public $db_version = '1140';
         /**
          * The single instance of the class.
          *
@@ -42966,7 +43789,14 @@ namespace {
         {
         }
         /**
-         * Returns true if the request is a store REST API request.
+         * Returns true if the request is a store REST API or UCP API request.
+         *
+         * The UCP namespace counts as one: like the Store API it returns data rather than rendered
+         * pages, so callers can skip the same work — block and template registration, site tracking.
+         *
+         * This is a rendering decision only. StoreApi\Authentication keeps its own, narrower check
+         * and gives UCP only its rate limiting: its other filters assume a browser client with a nonce,
+         * which a UCP agent never sends, so UCP routes must not inherit them.
          *
          * @return bool
          */
@@ -44487,6 +45317,12 @@ namespace {
          */
         protected $meta_type = 'post';
         /**
+         * IDs of orders currently being permanently deleted, keyed by order ID.
+         *
+         * @var array<int, true>
+         */
+        protected static $orders_being_deleted = array();
+        /**
          * Data stored in meta keys, but not considered "meta" for an order.
          *
          * @since 3.0.0
@@ -44757,6 +45593,17 @@ namespace {
          * @param string   $type Order item type. Default null.
          */
         public function delete_items($order, $type = \null)
+        {
+        }
+        /**
+         * Delete the metadata of the given order items.
+         *
+         * Uses a single-table DELETE because the SQLite database integration used by Studio and Playground can't run a multi-table one.
+         *
+         * @param int[] $item_ids Order item IDs.
+         * @return int|bool Number of deleted rows, true when there was nothing to delete, or false on failure.
+         */
+        private function delete_order_item_meta(array $item_ids)
         {
         }
         /**
@@ -45280,7 +46127,7 @@ namespace {
         /**
          * Add the user IDs whose recorded uses of the coupon were tied to any of the emails in a list of aliases.
          *
-         * @since 11.3.1
+         * @since 11.4.0
          * @param WC_Coupon $coupon  Coupon object.
          * @param array     $aliases User IDs and emails.
          * @return array The aliases plus any recorded user IDs, without duplicates.
@@ -45293,7 +46140,7 @@ namespace {
          *
          * Removes records holding the email, and all records of the user ID when one is given.
          *
-         * @since 11.3.1
+         * @since 11.4.0
          * @param string $email   Email address.
          * @param int    $user_id User ID, or 0 when the email has no account.
          * @return int Number of records removed.
@@ -45306,7 +46153,7 @@ namespace {
          *
          * Emails also match uses counted under a user ID when that use was recorded with the email.
          *
-         * @since 11.3.1
+         * @since 11.4.0
          * @param WC_Coupon $coupon  Coupon object.
          * @param array     $aliases User IDs and emails.
          * @return int
@@ -46630,6 +47477,17 @@ namespace {
         {
         }
         /**
+         * Check whether none of the requested statuses are known. WP_Query drops the status clause in that case, which would
+         * return every order. Runs on the final query args, after query filters. Until any wc_get_order_statuses() status is
+         * registered on `init`, all of them count as known, so early queries (e.g. during upgrades) still find orders.
+         *
+         * @param array $wp_query_args Final WP_Query args.
+         * @return bool
+         */
+        private function has_only_unknown_statuses(array $wp_query_args): bool
+        {
+        }
+        /**
          * Compile order response and set caches as needed for order ids.
          *
          * @param array    $order_ids  List of order IDS to compile.
@@ -47606,7 +48464,7 @@ namespace {
          * @since 3.0.0
          * @var array
          */
-        protected $internal_meta_keys = array('_visibility', '_sku', '_global_unique_id', '_customs_commodity_code', '_customs_country_of_origin', '_customs_description', '_price', '_regular_price', '_sale_price', '_sale_price_dates_from', '_sale_price_dates_to', 'total_sales', '_tax_status', '_tax_class', '_manage_stock', '_stock', '_stock_status', '_backorders', '_low_stock_amount', '_sold_individually', '_weight', '_length', '_width', '_height', '_upsell_ids', '_crosssell_ids', '_purchase_note', '_default_attributes', '_product_attributes', '_virtual', '_downloadable', '_download_limit', '_download_expiry', '_featured', '_downloadable_files', '_wc_rating_count', '_wc_average_rating', '_wc_review_count', '_variation_description', '_thumbnail_id', '_file_paths', '_product_image_gallery', '_wc_video_gallery', '_product_version', '_wp_old_slug', '_edit_last', '_edit_lock', '_cogs_total_value');
+        protected $internal_meta_keys = array('_visibility', '_sku', '_global_unique_id', '_mpn', '_customs_commodity_code', '_customs_country_of_origin', '_customs_description', '_price', '_regular_price', '_sale_price', '_sale_price_dates_from', '_sale_price_dates_to', 'total_sales', '_tax_status', '_tax_class', '_manage_stock', '_stock', '_stock_status', '_backorders', '_low_stock_amount', '_sold_individually', '_weight', '_length', '_width', '_height', '_upsell_ids', '_crosssell_ids', '_purchase_note', '_default_attributes', '_product_attributes', '_virtual', '_downloadable', '_download_limit', '_download_expiry', '_featured', '_downloadable_files', '_wc_rating_count', '_wc_average_rating', '_wc_review_count', '_variation_description', '_thumbnail_id', '_file_paths', '_product_image_gallery', '_wc_video_gallery', '_product_version', '_wp_old_slug', '_edit_last', '_edit_lock', '_cogs_total_value');
         /**
          * Meta data which should exist in the DB, even if empty.
          *
@@ -47627,6 +48485,12 @@ namespace {
          * @var array
          */
         protected $updated_props = array();
+        /**
+         * Lookup refreshes currently handed off to a product-type store, keyed by blog and product ID.
+         *
+         * @var array<string, bool>
+         */
+        private static $refreshing_lookup_table = array();
         /**
          * Method to obtain DB lock on SKU to make sure we only
          * create product with unique SKU for concurrent requests.
@@ -47809,6 +48673,8 @@ namespace {
         /**
          * Refresh the product meta lookup table row for a given product.
          *
+         * When the product type's data store extends this one, the refresh runs there so its lookup data is used.
+         *
          * @since 10.8.0
          * @param int $product_id Product ID.
          * @return void
@@ -47958,6 +48824,10 @@ namespace {
          * them on the same run and the product would qualify again on every run after that.
          * The exclusion must keep reading `_sale_price_dates_to` exactly the way
          * get_ending_sales() does, or a product ends up in neither queue. See the note there.
+         *
+         * Sale prices of '' and '0' are excluded because wc_apply_sale_state_for_product() skips
+         * them, so the price never changes and the product would match on every run. '0.00' is
+         * applied and settles, so it must stay matched: do not replace this with `> 0`.
          *
          * Keep the exclusion as NOT EXISTS: the LEFT JOIN ... IS NULL rewrite is faster on MariaDB
          * but materially slower on MySQL.
@@ -48561,6 +49431,53 @@ namespace {
          * @since 3.0.0
          */
         public function sync_stock_status(&$product)
+        {
+        }
+        /**
+         * Get the registered custom stock status every child shares, or out of stock when they don't all share one.
+         *
+         * @param WC_Product_Variable $product Product object.
+         * @return string
+         */
+        private function get_unanimous_custom_child_stock_status($product): string
+        {
+        }
+        /**
+         * Get the registered stock status options, excluding the three core statuses.
+         *
+         * @return array<string, string>
+         */
+        private function get_custom_stock_status_options(): array
+        {
+        }
+        /**
+         * Read the stored stock status rows of the given children, from postmeta while the lookup table is regenerating.
+         *
+         * @param int[] $child_ids Child product IDs.
+         * @return array<int, array{child_id: string, stock_status: string|null}>
+         */
+        private function read_child_stock_statuses(array $child_ids): array
+        {
+        }
+        /**
+         * Get the stock status shared by all children, or null when a child has no row, several rows, a NULL status or a different status.
+         *
+         * @param int[]                                                          $child_ids Child product IDs.
+         * @param array<int, array{child_id: string, stock_status: string|null}> $rows      Stored stock status rows of those children.
+         * @return string|null
+         */
+        private function get_shared_stock_status(array $child_ids, array $rows): ?string
+        {
+        }
+        /**
+         * Apply a derived custom stock status, falling back to out of stock if the setter rejects it.
+         *
+         * The setter replaces a status it does not recognize with in stock, which is never right when no child is in stock.
+         *
+         * @param WC_Product_Variable $product      Product object.
+         * @param string              $stock_status Custom stock status, or out of stock.
+         */
+        private function set_custom_or_out_of_stock_status($product, string $stock_status): void
         {
         }
         /**
@@ -49249,6 +50166,12 @@ namespace {
          */
         public const SKIP_REASON_NO_RECIPIENT = 'no_recipient';
         /**
+         * Skip-reason identifier used when the unpaid order timer cancelled the order and the email is set not to send for those.
+         *
+         * @since 11.4.0
+         */
+        public const SKIP_REASON_UNPAID_TIMEOUT = 'unpaid_timeout_notifications_disabled';
+        /**
          * Email method ID.
          *
          * @var string
@@ -49505,6 +50428,12 @@ namespace {
          */
         public $block_email_editor_enabled;
         /**
+         * Whether the email being sent is a block email, whose plain text part is built from its HTML.
+         *
+         * @var bool
+         */
+        private $is_block_email = \false;
+        /**
          * Whether Cc/Bcc recipients can be configured for this email.
          *
          * False for emails that carry a credential such as a password reset key.
@@ -49536,8 +50465,8 @@ namespace {
         /**
          * Handle multipart mail.
          *
-         * @param  PHPMailer $mailer PHPMailer object.
-         * @return PHPMailer
+         * @param  \PHPMailer\PHPMailer\PHPMailer $mailer PHPMailer object.
+         * @return \PHPMailer\PHPMailer\PHPMailer
          */
         public function handle_multipart($mailer)
         {
@@ -50072,7 +51001,7 @@ namespace {
         {
         }
         /**
-         * Prevent lazy loading on attachment images in email context by adding skip classes.
+         * Prevent lazy loading on attachment images in email context by removing web-only attributes and adding skip classes.
          * This is hooked into the wp_get_attachment_image_attributes filter.
          *
          * @param array $attributes The image attributes array.
@@ -50277,6 +51206,15 @@ namespace {
          * @param WC_Order|false $order Order object.
          */
         public function trigger($order_id, $order = \false)
+        {
+        }
+        /**
+         * Whether the email should go out, given the setting for orders the unpaid order timer cancelled.
+         *
+         * @param WC_Order $order The order.
+         * @return bool
+         */
+        private function should_send_for_unpaid_timeout(\WC_Order $order): bool
         {
         }
         /**
@@ -53153,7 +54091,7 @@ namespace {
         /**
          * Product category to export
          *
-         * @param string $product_category_to_export Product category slug to export, empty string exports all.
+         * @param string[] $product_category_to_export Product category slugs to export, empty array exports all.
          *
          * @since  3.5.0
          * @return void
@@ -54115,6 +55053,16 @@ namespace {
          * @return void
          */
         public function maybe_onboard_with_transact()
+        {
+        }
+        /**
+         * Onboard the merchant with the Transact platform when PayPal Standard is enabled and uses Orders v2.
+         *
+         * @param bool $force Whether the merchant asked for it. See TransactAccountManager::do_onboarding().
+         *
+         * @return void
+         */
+        private function onboard_with_transact(bool $force): void
         {
         }
         /**
@@ -55702,11 +56650,24 @@ namespace {
         {
         }
         /**
+         * Get the parent product a variation row names.
+         *
+         * An update import never fills in a placeholder parent, so there the parent must be an existing variable product.
+         *
+         * @param mixed $parent_id Parent ID from the row or the variation's current parent, or null when neither exists.
+         * @return WC_Product|WP_Error The parent, or an error when it cannot hold the variation.
+         */
+        private function get_variation_parent($parent_id)
+        {
+        }
+        /**
          * Set variation data.
+         *
+         * The parent is checked by process_item() before this runs, so the error is only returned to other callers.
          *
          * @param WC_Product $variation Product instance.
          * @param array      $data    Item data.
-         * @return WC_Product|WP_Error
+         * @return WP_Error|null Error when the parent cannot hold the variation.
          * @throws Exception If data cannot be set.
          */
         protected function set_variation_data(&$variation, $data)
@@ -55797,8 +56758,8 @@ namespace {
         {
         }
         /**
-         * Explode CSV cell values using commas by default, and handling escaped
-         * separators.
+         * Explode CSV cell values using commas by default, handling escaped
+         * separators and values wrapped in double quotes.
          *
          * @since  3.2.0
          * @param  string $value     Value to explode.
@@ -55806,6 +56767,51 @@ namespace {
          * @return array
          */
         protected function explode_values($value, $separator = ',')
+        {
+        }
+        /**
+         * Re-join exploded segments that were wrapped in double quotes, so a quoted value
+         * can contain the separator, as in `Red, "Blue, navy", Green`. Quotes that are
+         * balanced inside a segment (`"Large" size`) never open or close a value.
+         *
+         * @since 11.4.0
+         *
+         * @param string[] $segments  Segments produced by splitting the cell on the separator.
+         * @param string   $separator Separator the segments were split on.
+         * @return string[]
+         */
+        protected function group_quoted_values(array $segments, $separator)
+        {
+        }
+        /**
+         * Whether a trimmed segment starts a double-quoted value: it begins with a quote that the
+         * segment either closes itself (`"Large"`) or leaves open (`"Blue`, an odd number of quotes).
+         * A lone `"` is left as it is.
+         *
+         * @param string $segment Trimmed segment.
+         * @return bool
+         */
+        private function opens_quoted_value(string $segment): bool
+        {
+        }
+        /**
+         * Whether a trimmed segment is a complete double-quoted value on its own, such as `"Large"`.
+         * A segment with more quotes, such as `"Pro" or "Max"`, is ambiguous and is left as it is.
+         *
+         * @param string $segment Trimmed segment.
+         * @return bool
+         */
+        private function is_self_closed_quoted_value(string $segment): bool
+        {
+        }
+        /**
+         * Whether a trimmed segment ends a double-quoted value opened by an earlier segment: it ends
+         * with a quote that is not balanced inside the segment, such as `navy"` but not `15" Wheel"` or a lone `"`.
+         *
+         * @param string $segment Trimmed segment.
+         * @return bool
+         */
+        private function closes_quoted_value(string $segment): bool
         {
         }
         /**
@@ -55835,6 +56841,22 @@ namespace {
      */
     class WC_Product_CSV_Importer extends \WC_Product_Importer
     {
+        /**
+         * CSV relationship columns and their corresponding keys after expansion.
+         */
+        private const RELATIONSHIP_FIELDS = array('parent_id' => 'parent_id', 'grouped_products' => 'children', 'upsell_ids' => 'upsell_ids', 'cross_sell_ids' => 'cross_sell_ids');
+        /**
+         * Product IDs and unresolved SKUs from the current update relationship cell.
+         *
+         * @var list<int|string>|null Null outside relationship formatting.
+         */
+        private $relationship_references = \null;
+        /**
+         * Relationship values containing an unresolved SKU, keyed by parsed row index and field.
+         *
+         * @var array
+         */
+        private $pending_relationships = array();
         /**
          * Tracks current row being parsed.
          *
@@ -55926,8 +56948,8 @@ namespace {
          * If mapping to an id: and the product ID does not exist, this link is not
          * valid.
          *
-         * If mapping to a SKU and the product ID does not exist, a temporary object
-         * will be created so it can be updated later.
+         * An unresolved SKU in an update row returns an empty string until the row runs.
+         * In a new-product import, an unresolved SKU creates a temporary product.
          *
          * @param string $value Field value.
          *
@@ -55937,16 +56959,129 @@ namespace {
         {
         }
         /**
+         * Parse a relationship reference, retaining the SKU if an update needs to retry it.
+         *
+         * @param string $value Field value.
+         * @return int|string Product ID, unresolved SKU, or an empty string.
+         */
+        private function parse_relative_reference($value)
+        {
+        }
+        /**
+         * Find the saved product for a relationship SKU, excluding temporary products.
+         *
+         * @param string $sku Product SKU.
+         * @return int Product ID, or zero if the SKU is unavailable.
+         */
+        private function get_relationship_product_id_by_sku(string $sku): int
+        {
+        }
+        /**
+         * Keep unresolved SKUs unless a formatting callback supplied a replacement.
+         *
+         * @param mixed $formatted Result of formatting the relationship cell.
+         * @return list<int|string>|string|null References to resolve, or null if none are pending.
+         */
+        private function get_pending_relationship($formatted)
+        {
+        }
+        /**
+         * Retry unresolved SKUs before saving and omit optional fields that still cannot be resolved.
+         *
+         * @param array $row           Parsed product data.
+         * @param array $relationships Pending relationship values keyed by product field.
+         * @param array $warnings      Warnings for optional fields omitted from this row.
+         * @return array|WP_Error Product data or an error if the parent SKU cannot be resolved.
+         */
+        private function resolve_pending_relationships(array $row, array $relationships, array &$warnings)
+        {
+        }
+        /**
          * Parse the ID field.
          *
          * If we're not doing an update, create a placeholder product so mapping works
-         * for rows following this one.
+         * for rows following this one. When updating, an ID that does not exist on
+         * this site falls back to the product matching the row's SKU, if the row can
+         * safely update it.
          *
          * @param string $value Field value.
          *
          * @return int
          */
         public function parse_id_field($value)
+        {
+        }
+        /**
+         * Find the product with the SKU of the row being parsed, as stored or as the import cleans it.
+         *
+         * SKUs saved through code can keep characters the import would clean, so the stored form is tried first.
+         *
+         * @return int Product ID, or 0 when no product has the SKU.
+         */
+        private function get_product_id_by_row_sku(): int
+        {
+        }
+        /**
+         * Get a column value of the row currently being parsed.
+         *
+         * @param string $key Mapped column key, such as 'sku' or 'type'.
+         * @return string Cell value converted to UTF-8, or an empty string when the file has no such column.
+         */
+        private function get_row_value(string $key): string
+        {
+        }
+        /**
+         * Convert a cell from the file to UTF-8 before it is parsed.
+         *
+         * @param string $value Raw cell value.
+         * @return string
+         */
+        private static function convert_to_utf8($value): string
+        {
+        }
+        /**
+         * Whether the row can update the product its SKU matched.
+         *
+         * Another type would make get_product_object() convert the product. An `id:` reference in a row whose own ID
+         * comes from another site most likely points at a product of that site as well.
+         *
+         * @param int $product_id Existing product ID matched by SKU.
+         * @return bool
+         */
+        private function row_can_update_product(int $product_id): bool
+        {
+        }
+        /**
+         * Whether the row would save the product matched by SKU as the type it already has.
+         *
+         * A file without a Type column cannot convert anything.
+         *
+         * @param int $product_id Existing product ID matched by SKU.
+         * @return bool
+         */
+        private function row_type_matches_product(int $product_id): bool
+        {
+        }
+        /**
+         * Get the product type a parsed Type cell saves as.
+         *
+         * The cell also holds the virtual and downloadable flags. The first other value is the type, and an empty cell means simple.
+         *
+         * @param string[] $values Parsed Type cell values, lowercased.
+         * @return string
+         */
+        private static function get_type_from_values(array $values): string
+        {
+        }
+        /**
+         * Parse a SKU cell, removing the apostrophe the exporter puts before a leading =, +, - or @.
+         *
+         * @since 11.4.0
+         *
+         * @param string $value Field value.
+         * @return string
+         */
+        public function parse_sku_field($value)
         {
         }
         /**
@@ -55967,6 +57102,23 @@ namespace {
          * @return array
          */
         public function parse_comma_field($value)
+        {
+        }
+        /**
+         * Parse an attribute default value from a CSV.
+         *
+         * The default is matched against the attribute options with a strict comparison, so
+         * it goes through the same parsing as the values: a quoted default loses its quotes
+         * the way the quoted option does. A cell that would split into several values is
+         * kept whole, since the default is a single value.
+         *
+         * @since 11.4.0
+         *
+         * @param string $value Field value.
+         *
+         * @return string
+         */
+        public function parse_attribute_default_field($value)
         {
         }
         /**
@@ -56080,6 +57232,22 @@ namespace {
          * @return string|null
          */
         public function parse_datetime_field($value)
+        {
+        }
+        /**
+         * Parse the "date on sale to" field from a CSV.
+         *
+         * A date-only value becomes the end of that day (23:59:59), matching the product edit
+         * screen. Values with a time, a timezone, a Unix timestamp or a relative expression are
+         * left as written.
+         *
+         * @since 11.4.0
+         *
+         * @param string $value Field value.
+         *
+         * @return string|null
+         */
+        public function parse_date_on_sale_to_field($value)
         {
         }
         /**
@@ -56263,9 +57431,23 @@ namespace {
          * update existing is false, and likewise, if updating products, do not
          * process rows which do not exist if an ID, SKU, or non-blank Global Unique ID is provided.
          *
-         * @return array
+         * @return array Import results, with a warnings list when a saved row skipped an optional field.
          */
         public function import()
+        {
+        }
+        /**
+         * Explain a failed row whose ID and SKU point at two different products.
+         *
+         * A failure about the row's own type is left as it is.
+         *
+         * @param WP_Error $error       Error returned when processing the row.
+         * @param int      $id          Existing product ID the row's ID column matched.
+         * @param string   $sku         SKU column value of the row.
+         * @param int      $id_from_sku Product ID that already uses the row's SKU.
+         * @return WP_Error
+         */
+        private function add_sku_conflict_hint(\WP_Error $error, int $id, string $sku, int $id_from_sku): \WP_Error
         {
         }
     }
@@ -58743,6 +59925,49 @@ namespace {
         {
         }
     }
+}
+namespace Automattic\WooCommerce\Internal\RestApi {
+    /**
+     * Line item checks shared by the order controllers.
+     *
+     * The checks use the controller's own get_product_id() and item_is_null(), so subclass overrides still apply.
+     */
+    trait OrderLineItemValidationTrait
+    {
+        /**
+         * Checks whether a line item is a custom item: one with no product, but a name and a total.
+         *
+         * @param array $line_item Line item data from the request.
+         * @return bool
+         */
+        private function is_custom_line_item($line_item): bool
+        {
+        }
+        /**
+         * Checks that every new line item, other than custom items, points to an existing product, before any item is saved.
+         * Otherwise a bad item fails the request after earlier items were already saved, along with any stock changes.
+         *
+         * @param mixed $line_items Line items from the request.
+         * @return void
+         * @throws \WC_REST_Exception When a new line item has no product reference, or its product doesn't exist.
+         */
+        private function check_new_line_item_products($line_items): void
+        {
+        }
+        /**
+         * Checks that a new line item points to an existing product, unless it's a custom item.
+         *
+         * @param array                  $line_item Line item data from the request.
+         * @param \WC_Product|false|null $product   The product the line item resolves to.
+         * @return void
+         * @throws \WC_REST_Exception When the product doesn't exist.
+         */
+        private function check_line_item_product($line_item, $product): void
+        {
+        }
+    }
+}
+namespace {
     /**
      * REST API Orders controller class.
      *
@@ -58751,6 +59976,7 @@ namespace {
      */
     class WC_REST_Orders_V1_Controller extends \WC_REST_Posts_Controller
     {
+        use \Automattic\WooCommerce\Internal\RestApi\OrderLineItemValidationTrait;
         /**
          * Maps each order line request argument to the order_item_type stored for it.
          *
@@ -58820,7 +60046,7 @@ namespace {
         /**
          * Prepare a single order for create.
          *
-         * @throws WC_REST_Exception If the customer ID is invalid.
+         * @throws WC_REST_Exception If the customer ID, or a new line item's product, is invalid.
          *
          * @param  WP_REST_Request $request Request object.
          * @return WP_Error|WC_Order $data Object.
@@ -59495,7 +60721,7 @@ namespace {
          * Get all attributes.
          *
          * @param WP_REST_Request $request The request to get the attributes from.
-         * @return array
+         * @return WP_REST_Response
          */
         public function get_items($request)
         {
@@ -61999,6 +63225,18 @@ namespace {
         {
         }
         /**
+         * Convert a REST date that names its own UTC offset to the UTC 'Y-m-d H:i:s' form that GMT date columns store.
+         *
+         * WP_Date_Query re-expresses offset dates in the site timezone even when the column is GMT, shifting them by the site offset.
+         * Dates without an offset and values that can't be parsed are returned unchanged.
+         *
+         * @param mixed $date The date, usually an RFC 3339 string from a REST request.
+         * @return mixed The equivalent UTC date string, or the original value.
+         */
+        private static function to_gmt_date_query_value($date)
+        {
+        }
+        /**
          * Get objects.
          *
          * @since  3.0.0
@@ -62283,6 +63521,7 @@ namespace {
     class WC_REST_Orders_V2_Controller extends \WC_REST_CRUD_Controller
     {
         // phpcs:enable
+        use \Automattic\WooCommerce\Internal\RestApi\OrderLineItemValidationTrait;
         /**
          * Endpoint namespace.
          *
@@ -62313,6 +63552,12 @@ namespace {
          * @var array
          */
         protected $request = array();
+        /**
+         * Order whose item set_item() is preparing, so new line items are priced at the order's tax location.
+         *
+         * @var WC_Order|null
+         */
+        private $order_for_item = \null;
         /**
          * Register the routes for orders.
          */
@@ -62469,6 +63714,7 @@ namespace {
         /**
          * Prepare a single order for create or update.
          *
+         * @throws WC_REST_Exception When a new line item's product doesn't exist.
          * @param  WP_REST_Request $request Request object.
          * @param  bool            $creating If is creating a new object.
          * @return WP_Error|WC_Data
@@ -64972,6 +66218,16 @@ namespace {
         {
         }
         /**
+         * Scan the template files WooCommerce would load, after the template filters, for theme overrides.
+         *
+         * @since 11.4.0
+         *
+         * @return array{overrides: array<int, array<string, string>>, has_outdated_templates: bool}
+         */
+        public function get_template_overrides(): array
+        {
+        }
+        /**
          * Clear the system status theme cache
          */
         public static function clean_theme_cache()
@@ -65966,12 +67222,12 @@ namespace {
          * Get the shared refund calculation engine.
          *
          * DataUtils is the calculation/validation engine shared with the wc/v4
-         * refunds endpoints (the V4 segment in its namespace is historical); using
-         * it here keeps wc/v3 and wc/v4 refund math identical.
+         * refunds endpoints; using it here keeps wc/v3 and wc/v4 refund math
+         * identical.
          *
-         * @return \Automattic\WooCommerce\Internal\RestApi\Routes\V4\Refunds\DataUtils
+         * @return \Automattic\WooCommerce\Internal\RestApi\Refunds\DataUtils
          */
-        private function get_data_utils(): \Automattic\WooCommerce\Internal\RestApi\Routes\V4\Refunds\DataUtils
+        private function get_data_utils(): \Automattic\WooCommerce\Internal\RestApi\Refunds\DataUtils
         {
         }
         /**
@@ -66079,6 +67335,7 @@ namespace {
     class WC_REST_Orders_Controller extends \WC_REST_Orders_V2_Controller
     {
         use \Automattic\WooCommerce\Internal\CostOfGoodsSold\CogsAwareTrait;
+        use \Automattic\WooCommerce\Internal\RestApi\OrderLineItemValidationTrait;
         /**
          * Endpoint namespace.
          *
@@ -66536,6 +67793,40 @@ namespace {
         {
         }
         /**
+         * Get all attributes, limited to the requested slugs when the `slug` parameter is set.
+         *
+         * @since 11.4.0 Supports the `slug` parameter.
+         *
+         * @param WP_REST_Request<array<string, mixed>> $request The request to get the attributes from.
+         * @return WP_REST_Response
+         */
+        public function get_items($request)
+        {
+        }
+        /**
+         * Get the attribute taxonomy names (the `slug` field of the response) requested in the `slug` parameter.
+         *
+         * Slugs are normalized the same way as on create, so `pa_color`, `color` and `Color` all become `pa_color`.
+         *
+         * @since 11.4.0
+         *
+         * @param WP_REST_Request<array<string, mixed>> $request Full details about the request.
+         * @return string[] Taxonomy names, or an empty array when no slug was requested.
+         */
+        protected function get_requested_taxonomy_names($request)
+        {
+        }
+        /**
+         * Get the query params for collections.
+         *
+         * @since 11.4.0
+         *
+         * @return array
+         */
+        public function get_collection_params()
+        {
+        }
+        /**
          * Create a single attribute.
          *
          * @param WP_REST_Request $request Full details about the request.
@@ -66757,6 +68048,15 @@ namespace {
          * @return array|WP_Error
          */
         public function get_items($request)
+        {
+        }
+        /**
+         * Validate and normalize the request rating against the item schema.
+         *
+         * @param WP_REST_Request<array<string, mixed>> $request Full details about the request.
+         * @return WP_Error|null Validation error, or null if the rating is absent or valid.
+         */
+        private function validate_and_sanitize_rating($request)
         {
         }
         /**
@@ -67131,6 +68431,41 @@ namespace {
         {
         }
     }
+}
+namespace Automattic\WooCommerce\Internal\RestApi {
+    /**
+     * Track new product images and remove unused uploads after a failed update.
+     */
+    trait ProductImageUploadCleanupTrait
+    {
+        /**
+         * Stores attachment IDs processed during the current request for potential cleanup.
+         *
+         * @var int[]
+         */
+        private $processed_attachment_ids_for_request = array();
+        /**
+         * Update a product and remove new images that the saved product does not use on failure.
+         *
+         * @since 11.4.0
+         *
+         * @param \WP_REST_Request<array> $request Request object.
+         * @return \WP_REST_Response|\WP_Error
+         */
+        public function update_item($request)
+        {
+        }
+        /**
+         * Remove newly uploaded images that the persisted product does not use.
+         *
+         * @param int $product_id Product ID.
+         */
+        private function delete_unused_uploaded_images(int $product_id): void
+        {
+        }
+    }
+}
+namespace {
     /**
      * REST API Products controller class.
      *
@@ -67140,6 +68475,7 @@ namespace {
     class WC_REST_Products_Controller extends \WC_REST_Products_V2_Controller
     {
         use \Automattic\WooCommerce\Internal\CostOfGoodsSold\CogsAwareRestControllerTrait;
+        use \Automattic\WooCommerce\Internal\RestApi\ProductImageUploadCleanupTrait;
         use \Automattic\WooCommerce\Internal\RestApi\ProductRequestPreparationTrait;
         /**
          * Endpoint namespace.
@@ -67155,6 +68491,15 @@ namespace {
          * @var string
          */
         private $search_sku_arg_value = '';
+        /**
+         * The value of the 'search_mpn' argument if present.
+         *
+         * See prepare_objects_query()
+         *
+         * @var string
+         * @since 11.4.0
+         */
+        private $search_mpn_arg_value = '';
         /**
          * If the 'search_name_or_sku' argument is present this will be set
          * to an array of the (space-separated) tokens that form the argument value.
@@ -67181,12 +68526,6 @@ namespace {
          * @var array
          */
         private $exclude_status = array();
-        /**
-         * Stores attachment IDs processed during the current request for potential cleanup.
-         *
-         * @var array
-         */
-        private $processed_attachment_ids_for_request = array();
         /**
          * Register the routes for products.
          */
@@ -70936,31 +72275,52 @@ namespace {
         {
         }
         /**
-         * Send a Tracks even when a Helper connection process is initiated.
+         * Send a Tracks event when a Helper connection process is initiated.
+         *
+         * @since 11.4.0 Added the `$funnel_id` parameter.
+         *
+         * @param string $funnel_id Id of the connect attempt.
          */
-        public function track_helper_connection_start()
+        public function track_helper_connection_start($funnel_id = '')
         {
         }
         /**
-         * Send a Tracks even when a Helper connection process is cancelled.
+         * Send a Tracks event when a Helper connection process is cancelled.
+         *
+         * @since 11.4.0 Added the `$funnel_id` parameter.
+         *
+         * @param string $funnel_id Id of the connect attempt.
          */
-        public function track_helper_connection_cancelled()
+        public function track_helper_connection_cancelled($funnel_id = '')
         {
         }
         /**
-         * Send a Tracks even when a Helper connection process completed successfully.
+         * Send a Tracks event when a Helper connection process completed successfully.
+         *
+         * @since 11.4.0 Added the `$funnel_id` parameter.
+         *
+         * @param string $funnel_id Id of the connect attempt.
          */
-        public function track_helper_connection_complete()
+        public function track_helper_connection_complete($funnel_id = '')
         {
         }
         /**
-         * Send a Tracks even when a Helper has been disconnected.
+         * Build the funnel_id event property, omitted when the id is missing or invalid.
+         *
+         * @param mixed $funnel_id Candidate id passed by the hook.
+         * @return array
+         */
+        private function get_funnel_id_properties($funnel_id): array
+        {
+        }
+        /**
+         * Send a Tracks event when a Helper has been disconnected.
          */
         public function track_helper_disconnected()
         {
         }
         /**
-         * Send a Tracks even when Helper subscriptions are refreshed.
+         * Send a Tracks event when Helper subscriptions are refreshed.
          */
         public function track_helper_subscriptions_refresh()
         {
@@ -71008,6 +72368,14 @@ namespace {
          * @return void
          */
         public function track_product_importer_complete()
+        {
+        }
+        /**
+         * Check that the request carries a valid product importer nonce.
+         *
+         * @return bool
+         */
+        private function has_valid_nonce(): bool
         {
         }
     }
@@ -72404,6 +73772,75 @@ namespace {
         {
         }
         /**
+         * Stops the install when the package needs a newer WordPress or PHP than the site runs.
+         *
+         * WP_Upgrader::install_package() doesn't run the requirement check WordPress runs on an upload, so without
+         * this the extension lands on disk and only fails when it's activated, with a generic error.
+         * A copy that's already installed is left to the existing folder_exists handling.
+         *
+         * @since 11.4.0
+         * @param string $destination The plugins or themes directory the package installs into.
+         * @return void
+         * @throws WC_REST_WCCOM_Site_Installer_Error If the site doesn't meet the package's requirements.
+         */
+        protected function check_package_requirements(string $destination): void
+        {
+        }
+        /**
+         * Whether a copy is already installed at the path, using the same test as install_package()'s folder_exists check.
+         *
+         * An empty folder doesn't count: install_package() installs into it, so the requirements still need checking.
+         *
+         * @since 11.4.0
+         * @param string $path Where the package would be installed, as a local path.
+         * @return bool
+         */
+        private function is_installed_copy(string $path): bool
+        {
+        }
+        /**
+         * Turns a WP_Filesystem path into the local path PHP's own file functions can read, as Plugin_Upgrader::check_package() does.
+         *
+         * Over FTP or SSH the filesystem's root can differ from the local one, so the unpacked package's path doesn't
+         * work with is_dir() and friends until it's mapped back.
+         *
+         * @since 11.4.0
+         * @param string $path A path from WP_Filesystem, such as the unpacked package's.
+         * @return string
+         */
+        private function get_local_path(string $path): string
+        {
+        }
+        /**
+         * Gets the directory that holds the plugin or theme files, the way install_package() picks it.
+         *
+         * @since 11.4.0
+         * @param string $unpacked_path The directory the package was unpacked into.
+         * @return string The directory, or an empty string when there's nothing to read.
+         */
+        private function get_package_root(string $unpacked_path): string
+        {
+        }
+        /**
+         * Reads the WordPress and PHP requirements from the package's plugin or theme headers.
+         *
+         * @since 11.4.0
+         * @param string $source The directory that holds the plugin or theme files.
+         * @return array{RequiresWP: string, RequiresPHP: string}
+         */
+        private function get_package_headers(string $source): array
+        {
+        }
+        /**
+         * Removes the unpacked package, as install_package() would after installing it.
+         *
+         * @since 11.4.0
+         * @return void
+         */
+        private function delete_unpacked_package(): void
+        {
+        }
+        /**
          * Connect to wccom if installing a theme
          *
          * @return void
@@ -72473,9 +73910,11 @@ namespace {
         const MISSING_UNPACKED_PATH = 'missing_unpacked_path';
         const UNKNOWN_FILENAME = 'unknown_filename';
         const PLUGIN_ACTIVATION_ERROR = 'plugin_activation_error';
+        const INCOMPATIBLE_WP_REQUIRED_VERSION = 'incompatible_wp_required_version';
+        const INCOMPATIBLE_PHP_REQUIRED_VERSION = 'incompatible_php_required_version';
         const UNEXPECTED_ERROR = 'unexpected_error';
         const FAILED_TO_RESET_INSTALLATION_STATE = 'failed_to_reset_installation_state';
-        const ERROR_MESSAGES = array(self::NOT_AUTHENTICATED => 'Authentication required', self::NO_ACCESS_TOKEN => 'No access token provided', self::NO_SIGNATURE => 'No signature provided', self::SITE_NOT_CONNECTED => 'Site not connected to WooCommerce.com', self::INVALID_TOKEN => 'Invalid access token provided', self::REQUEST_VERIFICATION_FAILED => 'Request verification by signature failed', self::USER_NOT_FOUND => 'Token owning user not found', self::NO_PERMISSION => 'You do not have permission to install plugin or theme', self::IDEMPOTENCY_KEY_MISMATCH => 'Idempotency key mismatch', self::NO_INITIATED_INSTALLATION_FOUND => 'No initiated installation for the product found', self::ALL_INSTALLATION_STEPS_RUN => 'All installation steps have been run', self::REQUESTED_STEP_ALREADY_RUN => 'Requested step has already been run', self::PLUGIN_ALREADY_INSTALLED => 'The plugin has already been installed', self::INSTALLATION_ALREADY_RUNNING => 'The installation of the plugin is already running', self::INSTALLATION_FAILED => 'The installation of the plugin failed', self::FILESYSTEM_REQUIREMENTS_NOT_MET => 'The filesystem requirements are not met', self::FAILED_GETTING_PRODUCT_INFO => 'Failed to retrieve product info from WooCommerce.com', self::INVALID_PRODUCT_INFO_RESPONSE => 'Invalid product info response from WooCommerce.com', self::WCCOM_PRODUCT_MISSING_SUBSCRIPTION => 'Product subscription is missing', self::WCCOM_PRODUCT_MISSING_PACKAGE => 'Could not find product package', self::MISSING_DOWNLOAD_PATH => 'Download path is missing', self::MISSING_UNPACKED_PATH => 'Unpacked path is missing', self::UNKNOWN_FILENAME => 'Unknown product filename', self::PLUGIN_ACTIVATION_ERROR => 'Plugin activation error', self::UNEXPECTED_ERROR => 'Unexpected error', self::FAILED_TO_RESET_INSTALLATION_STATE => 'Failed to reset installation state');
+        const ERROR_MESSAGES = array(self::NOT_AUTHENTICATED => 'Authentication required', self::NO_ACCESS_TOKEN => 'No access token provided', self::NO_SIGNATURE => 'No signature provided', self::SITE_NOT_CONNECTED => 'Site not connected to WooCommerce.com', self::INVALID_TOKEN => 'Invalid access token provided', self::REQUEST_VERIFICATION_FAILED => 'Request verification by signature failed', self::USER_NOT_FOUND => 'Token owning user not found', self::NO_PERMISSION => 'You do not have permission to install plugin or theme', self::IDEMPOTENCY_KEY_MISMATCH => 'Idempotency key mismatch', self::NO_INITIATED_INSTALLATION_FOUND => 'No initiated installation for the product found', self::ALL_INSTALLATION_STEPS_RUN => 'All installation steps have been run', self::REQUESTED_STEP_ALREADY_RUN => 'Requested step has already been run', self::PLUGIN_ALREADY_INSTALLED => 'The plugin has already been installed', self::INSTALLATION_ALREADY_RUNNING => 'The installation of the plugin is already running', self::INSTALLATION_FAILED => 'The installation of the plugin failed', self::FILESYSTEM_REQUIREMENTS_NOT_MET => 'The filesystem requirements are not met', self::FAILED_GETTING_PRODUCT_INFO => 'Failed to retrieve product info from WooCommerce.com', self::INVALID_PRODUCT_INFO_RESPONSE => 'Invalid product info response from WooCommerce.com', self::WCCOM_PRODUCT_MISSING_SUBSCRIPTION => 'Product subscription is missing', self::WCCOM_PRODUCT_MISSING_PACKAGE => 'Could not find product package', self::MISSING_DOWNLOAD_PATH => 'Download path is missing', self::MISSING_UNPACKED_PATH => 'Unpacked path is missing', self::UNKNOWN_FILENAME => 'Unknown product filename', self::PLUGIN_ACTIVATION_ERROR => 'Plugin activation error', self::INCOMPATIBLE_WP_REQUIRED_VERSION => 'The product requires a newer version of WordPress', self::INCOMPATIBLE_PHP_REQUIRED_VERSION => 'The product requires a newer version of PHP', self::UNEXPECTED_ERROR => 'Unexpected error', self::FAILED_TO_RESET_INSTALLATION_STATE => 'Failed to reset installation state');
         const HTTP_CODES = array(self::NOT_AUTHENTICATED => 401, self::NO_ACCESS_TOKEN => 400, self::NO_SIGNATURE => 400, self::SITE_NOT_CONNECTED => 401, self::INVALID_TOKEN => 401, self::REQUEST_VERIFICATION_FAILED => 400, self::USER_NOT_FOUND => 401, self::NO_PERMISSION => 403, self::IDEMPOTENCY_KEY_MISMATCH => 400, self::NO_INITIATED_INSTALLATION_FOUND => 400, self::ALL_INSTALLATION_STEPS_RUN => 400, self::REQUESTED_STEP_ALREADY_RUN => 400, self::UNEXPECTED_ERROR => 500);
     }
     /**
@@ -74434,13 +75873,118 @@ namespace Automattic\WooCommerce\Abilities {
          */
         public static function get_registration_args(): array;
     }
+}
+namespace Automattic\WooCommerce\Internal\Abilities {
     /**
-     * An ability that changes one object and saves it one time. Register it with
-     * a subclass as the `ability_class`. The execute callback loads the object,
-     * checks the `extensions` input against the field schemas, changes the object
-     * in memory, writes the fields with their `update_callback`, runs the validators
-     * that ExtensibleAbilities::register_validator() adds, and then saves it. A
-     * rejection from any step saves nothing.
+     * The base class of the WooCommerce abilities.
+     *
+     * WordPress 7.2 prepares the ability input with WP_Ability::prepare_input() before
+     * the callbacks run. This class backports that method, so the callbacks get converted
+     * input on WordPress 7.0 and 7.1 too. Direct permission checks must pass the result
+     * of prepare_input() to check_permissions(), and must return early when that result
+     * is a WP_Error, because check_permissions() hands it to the permission callback.
+     * Pass raw input to execute(), which prepares it before checking permissions.
+     *
+     * @since 11.4.0
+     */
+    class Ability extends \WP_Ability
+    {
+        /**
+         * Apply the schema default. Before WordPress 7.2, also convert valid input to
+         * the schema types, as WordPress 7.2 does in execute().
+         *
+         * Invalid input stays unchanged, so validate_input() refuses it as before.
+         *
+         * Remove when WooCommerce requires WordPress 7.2, together with prepare_input(),
+         * sanitize_input(), core_prepares_input() and get_input_error().
+         *
+         * @since 11.4.0
+         *
+         * @param mixed $input Optional. The raw input provided for the ability. Default `null`.
+         * @return mixed The input, converted before WordPress 7.2, or a WP_Error.
+         */
+        final public function normalize_input($input = null)
+        {
+        }
+        /**
+         * Normalize, validate and convert the input, the same way WordPress 7.2 does.
+         *
+         * WordPress 7.2 and later handle this in WP_Ability::prepare_input().
+         *
+         * @since 11.4.0
+         *
+         * @param mixed $input Optional. The raw input provided for the ability. Default `null`.
+         * @return mixed|\WP_Error The prepared input, or a WP_Error when any step fails.
+         */
+        public function prepare_input($input = null)
+        {
+        }
+        /**
+         * Convert validated input to the schema types, the same way WordPress 7.2 does.
+         *
+         * Converting can make validated input invalid, such as items that are unique
+         * as strings but not as integers, or a number too large for an integer that
+         * becomes 0 and breaks a minimum. The converted input is validated again and
+         * refused when it fails.
+         *
+         * @since 11.4.0
+         *
+         * @param mixed $input Validated ability input.
+         * @return mixed|\WP_Error The converted input, or a WP_Error when it cannot be converted.
+         */
+        protected function sanitize_input($input)
+        {
+        }
+        /**
+         * Check whether WordPress prepares the ability input itself, as WordPress 7.2 and later do.
+         *
+         * @return bool
+         */
+        private static function core_prepares_input(): bool
+        {
+        }
+        /**
+         * Get the first WP_Error in a converted value.
+         *
+         * @param mixed $value Converted value.
+         * @return \WP_Error|null
+         */
+        private static function get_input_error($value): ?\WP_Error
+        {
+        }
+        /**
+         * Validate the output, and tell the caller that the ability ran when the output is invalid.
+         *
+         * WordPress calls this method only after the execute callback returned output,
+         * so the callback may already have saved changes. The message says so, because some
+         * callers, such as MCP clients, receive only the message. Read-only abilities keep the
+         * original message, because they saved nothing.
+         *
+         * WordPress 7.2.1 returns its own error codes with this hint, so this override leaves them
+         * unchanged. Remove this override when WooCommerce requires WordPress 7.2.1.
+         *
+         * @since 11.4.0
+         *
+         * @param mixed $output The output of the execute callback.
+         * @return true|\WP_Error True when the output is valid, or a WP_Error.
+         */
+        protected function validate_output($output)
+        {
+        }
+    }
+}
+namespace Automattic\WooCommerce\Abilities {
+    /**
+     * An ability that changes a primary object, and optionally secondary objects,
+     * and saves them in one call. Register it with a subclass as the
+     * `ability_class`. The execute callback loads the primary object, checks the
+     * `extensions` input against the field input schemas, changes the objects in memory,
+     * writes the fields with their `set_callback`, runs the validators that
+     * ExtensibleAbilities::register_validator() adds, saves, and then prepares the
+     * response. A rejection before the save saves nothing. When prepare_response()
+     * returns a WP_Error, the change is already saved, so the error message names
+     * the saved object, and the error data gets `saved` set to true and the `id`
+     * of the object.
      *
      * The input schema gets the `extensions` property of the resource, so the
      * ability accepts the fields with no extra code.
@@ -74449,14 +75993,32 @@ namespace Automattic\WooCommerce\Abilities {
      * input is ignored. An ability whose own input schema sets
      * `additionalProperties` to false rejects it instead.
      *
-     * Only save() saves. The other steps must not save, send email or make HTTP
-     * requests.
+     * The object that load() returns is the primary object. An ability that saves
+     * more objects returns them from change(). These are the secondary objects. The field
+     * writes of every object run first, then the validators of each object's own
+     * resource, before the first save. The objects that get_objects_to_delete() lists get the
+     * validators too.
+     *
+     * Only save() saves, inside a database transaction. A WP_Error or an exception
+     * from save() rolls back every row it wrote, so an ability that saves secondary
+     * objects leaves nothing behind when a later save fails. After the last save,
+     * still inside the transaction, the syncs that ExtensibleAbilities::register_sync()
+     * adds write what the saved objects imply elsewhere, such as the price range a
+     * variable parent derives from its variations, or a row in a table of the
+     * extension. A sync also sees the objects the call deleted and the input of
+     * the call. A refusal there rolls the call back too. When a query hits a
+     * deadlock, a lock wait timeout or a snapshot conflict with a parallel call, the call rolls
+     * back and fails with a WP_Error instead of reporting the write. A rollback drops the
+     * object caches of the objects the call saved or deleted. It does not undo what a sync
+     * did outside the database, such as an HTTP request, and it does nothing on a
+     * table engine without transactions. The other steps must not save, send email
+     * or make HTTP requests.
      *
      * The API is experimental while the `extensible_abilities` feature exists.
      *
      * @since 11.3.0
      */
-    abstract class ActionableAbility extends \WP_Ability
+    abstract class ActionableAbility extends \Automattic\WooCommerce\Internal\Abilities\Ability
     {
         /**
          * Resource that the ability changes, for example `product` or `order`. The fields of this resource are written.
@@ -74474,17 +76036,24 @@ namespace Automattic\WooCommerce\Abilities {
          * @param array $input Ability input.
          * @return \WC_Data|\WP_Error
          */
-        abstract public function load(array $input);
+        abstract protected function load(array $input);
         /**
-         * Change the object in memory.
+         * Change the primary object in memory, and build the secondary objects that
+         * save() also writes. Return the secondary objects, each with its
+         * `extensions` input and, when it differs from get_resource(), the name of
+         * its resource. The field writes and the validators of that resource run on
+         * each one after the primary object, before save(). An ability that saves
+         * only the primary object returns null. The resource must be registered,
+         * otherwise the call is refused with `woocommerce_ability_resource_unknown`
+         * and nothing is saved.
          *
          * @since 11.3.0
          *
-         * @param \WC_Data $subject Object to change.
+         * @param \WC_Data $subject Primary object to change.
          * @param array    $input   Ability input.
-         * @return null|\WP_Error A WP_Error rejects the change, and nothing is saved.
+         * @return null|\WP_Error|array<int, array{0: \WC_Data, 1: array, 2?: string}> A WP_Error rejects the change, and nothing is saved. The field writes and the validators of the primary object still run, so the client gets their refusals in the same error. An array lists the secondary objects.
          */
-        abstract public function change($subject, array $input);
+        abstract protected function change($subject, array $input);
         /**
          * The ability output for the saved object. It must match the output schema
          * of the ability.
@@ -74492,21 +76061,81 @@ namespace Automattic\WooCommerce\Abilities {
          * @since 11.3.0
          *
          * @param \WC_Data $subject Saved object.
-         * @return mixed
+         * @return mixed|\WP_Error A WP_Error fails the call, but the change stays saved.
          */
-        abstract public function prepare_response($subject);
+        abstract protected function prepare_response($subject);
         /**
-         * Save the changed object. The default calls WC_Data::save(). When the save
-         * throws or leaves the object without an ID, it logs the error and returns
-         * a WP_Error with a fixed message, so the exception text stays out of the
-         * response.
+         * Save the changed object. The default calls WC_Data::save(). An order's
+         * save() catches a failed write, so the default reads that error from
+         * WC_Abstract_Order::get_last_save_error(). When the save fails or leaves
+         * the object without an ID, it logs the error and returns a WP_Error with a
+         * fixed message, so the exception text stays out of the response.
          *
          * @since 11.3.0
          *
          * @param \WC_Data $subject Changed object.
          * @return null|\WP_Error Null when the object was saved, a WP_Error when it was not.
          */
-        public function save($subject)
+        protected function save($subject)
+        {
+        }
+        /**
+         * Whether the ability writes the extension fields of its resource. An
+         * ability that does not, such as a delete, gets no `extensions` input.
+         *
+         * @since 11.4.0
+         *
+         * @return bool
+         */
+        protected function writes_extension_fields(): bool
+        {
+        }
+        /**
+         * Whether the ability runs the extensible abilities steps. When it returns
+         * false, the ability runs as with the feature off: no `extensions` input,
+         * no field writes, no validators and no syncs.
+         *
+         * @internal
+         * @since 11.4.0
+         *
+         * @return bool
+         */
+        protected function is_extensible(): bool
+        {
+        }
+        /**
+         * The objects that save() deleted for good, for the syncs. An ability that
+         * deletes objects collects them in save() and returns them here.
+         *
+         * @since 11.4.0
+         *
+         * @return \WC_Data[]
+         */
+        protected function get_deleted_objects(): array
+        {
+        }
+        /**
+         * The objects that save() moved to the trash, for the syncs. A trashed
+         * object can be restored, so a sync keeps what a restore needs.
+         *
+         * @since 11.4.0
+         *
+         * @return \WC_Data[]
+         */
+        protected function get_trashed_objects(): array
+        {
+        }
+        /**
+         * The objects that save() will delete or trash, for the validators. Each one
+         * goes through the validators of the resource before the first save, with
+         * `deleting` in the context, also when no other object of the call has it.
+         * Its value is read after change().
+         *
+         * @since 11.4.0
+         *
+         * @return \WC_Data[]
+         */
+        protected function get_objects_to_delete(): array
         {
         }
         /**
@@ -74516,8 +76145,95 @@ namespace Automattic\WooCommerce\Abilities {
          *
          * @param mixed $input Ability input.
          * @return mixed|\WP_Error The output of prepare_response(), or the WP_Error of the step that refused the change.
+         * @throws \Throwable When save() throws, after the rollback.
          */
         public function execute_change($input = null)
+        {
+        }
+        /**
+         * Run the syncs of each resource that the call saved or deleted, once,
+         * after the last save and before the commit. A deleted or trashed object
+         * is not in the saved list, even when it was the primary object.
+         *
+         * @param array<int, array{0: \WC_Data, 1: array, 2: string}> $objects The primary object and the secondary objects, with their resources.
+         * @param array                                               $input   Ability input.
+         * @return \WP_Error|null A WP_Error when a sync refused, and then the call rolls back.
+         */
+        private function sync(array $objects, array $input): ?\WP_Error
+        {
+        }
+        /**
+         * Drop the object caches of the objects a rolled back save() touched. The
+         * saves filled the caches with rows the rollback removed, so a read in the
+         * same request would still see them. The `WC_Data` meta cache, the product type cache, the
+         * product instance cache and the price lookup cache are separate from the post cache.
+         *
+         * @param array<int, array{0: \WC_Data, 1: array, 2: string}> $objects The primary object and the secondary objects.
+         * @param \WC_Data[]                                          $deleted The objects the call deleted.
+         */
+        private static function forget_rolled_back_objects(array $objects, array $deleted = array()): void
+        {
+        }
+        /**
+         * Check the input schema. When it refuses the input, name every bad extension
+         * field in one message, because an MCP client gets only the first message of an
+         * error. A failure with no bad extension field keeps the error of the schema.
+         *
+         * @since 11.4.0
+         *
+         * @param mixed $input Ability input.
+         * @return true|\WP_Error
+         */
+        public function validate_input($input = null)
+        {
+        }
+        /**
+         * Say what is wrong with each bad extension field of the input. An ability
+         * whose input has more `extensions`, such as one per item, adds those here.
+         *
+         * @since 11.4.0
+         *
+         * @param array $input Ability input that the schema refused.
+         * @return string[]
+         */
+        protected function get_field_refusals(array $input): array
+        {
+        }
+        /**
+         * Say what is wrong with each unknown namespace, unknown field, read-only field
+         * and bad value. A value of the wrong shape is left to the input schema.
+         *
+         * @since 11.4.0
+         *
+         * @param mixed         $values        Values keyed by namespace, then field.
+         * @param string        $resource_name Resource of the object that gets the values.
+         * @param callable|null $field_filter  Optional. Gets the arguments of a field and returns whether the object can take it. A field it refuses counts as unknown.
+         * @return string[]
+         */
+        protected static function describe_bad_fields($values, string $resource_name, ?callable $field_filter = null): array
+        {
+        }
+        /**
+         * Name the types an `anyOf` field takes when the value matches none of them, because the
+         * WordPress message then names no type. Other refusals keep the WordPress message.
+         *
+         * @param mixed                            $value    Value from the input.
+         * @param array<int, array<string, mixed>> $branches The `anyOf` branches.
+         * @param string                           $param    Path of the field in the input.
+         * @return string|null The refusal, or null to keep the WordPress message.
+         */
+        private static function describe_any_of_refusal($value, array $branches, string $param): ?string
+        {
+        }
+        /**
+         * Say that a namespace has no such field, and list the fields that the agent can write.
+         *
+         * @param array<string, array> $fields              Fields of the namespace that the object can take.
+         * @param string               $extension_namespace Extension namespace from the input.
+         * @param string               $field               Field name from the input.
+         * @return string
+         */
+        private static function describe_unknown_field(array $fields, string $extension_namespace, string $field): string
         {
         }
         /**
@@ -74531,34 +76247,65 @@ namespace Automattic\WooCommerce\Abilities {
         {
         }
         /**
-         * Check `extensions.<namespace>.<field>` input values against the schema of
-         * each field, and cast them. No callback runs here. A null value is kept as
-         * is, to delete the value.
+         * Check `extensions.<namespace>.<field>` input values against the input
+         * schema of each field, and cast them. No callback runs here. A null value
+         * passes only where the input schema declares null.
          *
-         * @param array<string, mixed> $values Values keyed by namespace, then field.
-         * @return array|\WP_Error A list of update_callback and value pairs, or a WP_Error when a value is rejected.
+         * @param array  $values        Values keyed by namespace, then field.
+         * @param string $resource_name Resource of the object that gets the values.
+         * @return array|\WP_Error A list of field arguments and value pairs, or a WP_Error when a value is rejected.
          */
-        private function prepare_fields(array $values)
+        private function prepare_fields(array $values, string $resource_name)
         {
         }
         /**
-         * Write the checked values to the object in memory with the update_callback
-         * of each field.
+         * Write the checked values to the object in memory with the set_callback
+         * of each field, also after one rejects its value. Each rejection goes into
+         * the given errors, as add_refusal() describes.
          *
-         * @param \WC_Data $subject Object to change.
-         * @param array    $updates Pairs of update_callback and value from prepare_fields().
-         * @return \WP_Error|null A WP_Error when a callback rejects a value or throws.
+         * @param \WC_Data  $subject Object to change.
+         * @param array     $updates Pairs of field arguments and value from prepare_fields().
+         * @param \WP_Error $refused Collects the refusals, including a field that does not apply to the object.
          */
-        private function apply_fields($subject, array $updates): ?\WP_Error
+        private function apply_fields($subject, array $updates, \WP_Error $refused): void
         {
         }
         /**
-         * Run the validators of the resource on the changed object.
+         * Run every validator of a resource on the changed object, also after a
+         * field or another validator refuses.
          *
-         * @param \WC_Data $subject Changed object.
-         * @return \WP_Error|null A WP_Error when a validator refuses the change.
+         * @param \WC_Data  $subject       Changed object.
+         * @param string    $resource_name Resource of the object.
+         * @param array     $context       The primary object of the call, whether the call deletes or trashes the object, the objects the call saves, and the objects it deletes or trashes.
+         * @param \WP_Error $refused       Collects the refusals.
          */
-        private function validate($subject): ?\WP_Error
+        private function validate($subject, string $resource_name, array $context, \WP_Error $refused): void
+        {
+        }
+        /**
+         * Add the codes of a rejection to the errors of the call. Each code becomes
+         * `<namespace>:<code>`, so refusals with the same code keep their own data.
+         * When the code is already taken in the same namespace, it gets a numeric
+         * suffix, as `<namespace>:<code>:2`. The errors keep the run order, so the
+         * first rejection gives the response its code and status, and
+         * join_refusals() puts every message into the first one.
+         *
+         * @param \WP_Error $rejected  Rejection from run_callback().
+         * @param string    $extension Extension that owns the callback.
+         * @param \WP_Error $refused   Collects the refusals.
+         */
+        private static function add_refusal(\WP_Error $rejected, string $extension, \WP_Error $refused): void
+        {
+        }
+        /**
+         * Put every refusal message into the first message, once each, because an
+         * MCP client shows only the first message of an error. The other codes and
+         * messages stay as they are for the clients that read all of them.
+         *
+         * @param \WP_Error $refused Refusals in run order.
+         * @return \WP_Error
+         */
+        private static function join_refusals(\WP_Error $refused): \WP_Error
         {
         }
         /**
@@ -74567,7 +76314,7 @@ namespace Automattic\WooCommerce\Abilities {
          * logged and becomes a 500 with a fixed message, so its text never reaches
          * the client.
          *
-         * @param callable             $callback Field update_callback or validator.
+         * @param callable             $callback Field set_callback, validator or sync.
          * @param array                $args     Callback arguments.
          * @param array<string, mixed> $data     Data that names the field or the namespace.
          * @return \WP_Error|null
@@ -74577,10 +76324,9 @@ namespace Automattic\WooCommerce\Abilities {
         }
         /**
          * Add the `extensions` property one time, at the top level of the input
-         * schema. It lists the fields that have an update_callback, and allows null
-         * for each one. Each `oneOf`, `anyOf` and `allOf` branch only accepts the
-         * key, so a branch with `additionalProperties` set to false does not reject
-         * it, and the schema does not grow with the number of branches.
+         * schema. Each `oneOf`, `anyOf` and `allOf` branch only accepts the key, so
+         * a branch with `additionalProperties` set to false does not reject it, and
+         * the schema does not grow with the number of branches.
          *
          * @param array<string, mixed> $schema Input schema.
          * @return array<string, mixed>
@@ -74597,7 +76343,9 @@ namespace Automattic\WooCommerce\Abilities {
         {
         }
         /**
-         * Add data to an error, and the 400 status when it has none.
+         * Add data to every code of an error, and the 400 status to a code that has
+         * none. It replaces the data of the code, because WP_Error::add_data() would
+         * also keep the old data, and the client would see it in `additional_data`.
          *
          * @param \WP_Error            $error Error.
          * @param array<string, mixed> $data  Data to add.
@@ -74616,7 +76364,7 @@ namespace Automattic\WooCommerce\Abilities {
      * object of that resource returns the field values under
      * `extensions.<namespace>.<field>`, and lists the fields in its output schema.
      * An ActionableAbility writes the same `extensions` input to the fields that
-     * have an `update_callback`, runs the validators of the resource, and saves
+     * have a `set_callback`, runs the validators of the resource, and saves
      * the object one time.
      * An extension also registers a query filter, which the list ability of the
      * resource accepts under `filters.extensions.<namespace>.<filter>`.
@@ -74647,11 +76395,17 @@ namespace Automattic\WooCommerce\Abilities {
          */
         private static array $validators = array();
         /**
-         * Fields already reported for a value that does not match the schema, keyed by resource, namespace and field.
+         * Syncs keyed by resource.
          *
-         * @var array<string, bool>
+         * @var array<string, array<int, array<string, mixed>>>
          */
-        private static array $reported = array();
+        private static array $syncs = array();
+        /**
+         * Prime callbacks keyed by resource.
+         *
+         * @var array<string, array<int, array<string, mixed>>>
+         */
+        private static array $primes = array();
         /**
          * Whether the store enabled the experimental feature.
          *
@@ -74673,6 +76427,10 @@ namespace Automattic\WooCommerce\Abilities {
          */
         private const QUERY_ARG_KEYS = array('meta_query', 'tax_query', 'include_ids', 'exclude_ids');
         /**
+         * Type names that the REST schema check knows. It accepts any value for another name.
+         */
+        private const JSON_TYPES = array('array', 'boolean', 'integer', 'null', 'number', 'object', 'string');
+        /**
          * Register a resource that abilities format, so extensions can register fields on it.
          *
          * Call it inside the `woocommerce_extensible_abilities_resources_init` action. A call after that action is refused.
@@ -74693,6 +76451,8 @@ namespace Automattic\WooCommerce\Abilities {
          *
          * Call it inside the `woocommerce_extensible_abilities_init` action. A call after that action is refused.
          * The resource must be registered with `register_resource()` in the earlier `woocommerce_extensible_abilities_resources_init` action.
+         * A field declares `get_callback` and `output_schema`, `set_callback` and `input_schema`, or both pairs. The
+         * first pair makes it readable and the second makes it writable. An incomplete pair is refused.
          *
          * @since 11.3.0
          *
@@ -74702,24 +76462,81 @@ namespace Automattic\WooCommerce\Abilities {
          *     @type string   $resource     Resource that an ability formats, for example `product`, `order` or `order_item`.
          *     @type string   $namespace    Slug of the extension that owns the field, such as `subscriptions`.
          *     @type string   $field        Field name inside the namespace, such as `trial_length`.
-         *     @type array    $schema       JSON schema of the value. It needs a `type`. Its `title` is the label clients show.
-         *                                  It cannot set `required`, because a value that fails its schema is
-         *                                  left out. For a field that is always present, allow null and return null.
-         *     @type callable $get_callback Receives the object and returns the value. A value that the schema
-         *                                  does not allow is left out, so return null when the object has no
-         *                                  value. A schema that allows null, such as `array( 'integer', 'null' )`,
-         *                                  keeps it. It reads the object it is given, not the database,
-         *                                  because an ability can format an object before it is saved.
-         *     @type callable $update_callback Optional. Receives the object and the value, and changes the object
-         *                                     in memory. It returns a WP_Error to reject the value, and then
-         *                                     nothing is saved. A field without it cannot be written. Rules:
-         *                                     1. It only sets values in memory. It does not save, send email
-         *                                        or make HTTP requests.
-         *                                     2. It receives the value already cast to the field schema.
-         *                                     3. A null value deletes the value of the field.
+         *     @type array    $output_schema Optional. JSON schema of the value that `get_callback` returns. Required
+         *                                  with `get_callback`. It needs one `type` other than null, because clients
+         *                                  expect one type for each field. Core publishes it as declared. Its
+         *                                  `title` is the label clients show. Leave a nested property out when it has
+         *                                  no value. Where a nested value must be null, such as an item of a list,
+         *                                  declare it with an `anyOf` that has a `{"type":"null"}` branch. A list of
+         *                                  types is refused in every nested schema under `properties`,
+         *                                  `patternProperties`, `additionalProperties`, `items`, `anyOf` and `oneOf`,
+         *                                  which are the keywords with a nested schema that WordPress supports (see
+         *                                  `rest_get_allowed_schema_keywords()`), and under `allOf`, which
+         *                                  WooCommerce also reads, because some clients refuse it.
+         *     @type string[] $object_types Optional. The object types the field applies to, as `get_type()` of the
+         *                                  object returns them, such as `simple` and `subscription` for a product or
+         *                                  `line_item` for an order item. The object must have a `get_type()` method.
+         *                                  The abilities leave the field out of the other objects and refuse a write
+         *                                  to them. Omit it for every type.
+         *     @type callable $get_callback Optional. Receives the object and returns the value. A field without it
+         *                                  is not in the output. Required with `output_schema`. Return null when the
+         *                                  object has no value, and the field is left out with no error. Any other
+         *                                  value that `output_schema` does not allow fails the call with
+         *                                  `woocommerce_ability_field_output_invalid`. A callback that throws fails
+         *                                  the call with `woocommerce_ability_extension_failed`. It reads the object
+         *                                  it is given, not the database, because an ability can format an object
+         *                                  before it is saved. An empty array for an `object` is sent as `{}`. The
+         *                                  callback must not return a list for an `object` or a `date-time` without
+         *                                  a UTC offset: the schema check accepts them, and a strict client refuses
+         *                                  the whole result.
+         *     @type array    $input_schema Optional. JSON schema of the value that `set_callback` receives. It needs
+         *                                  one `type` name, or an `anyOf` where each branch has one `type` name. A
+         *                                  list of types is refused, at the top level and in every nested schema under
+         *                                  the keywords listed for `output_schema`, because some clients refuse it: a
+         *                                  nullable value uses `[{"type":"string"},{"type":"null"}]` as its `anyOf`.
+         *                                  Core publishes it as declared. A value can be null only where it declares
+         *                                  null. Required with `set_callback`.
+         *     @type callable $set_callback Optional. Receives the object and the value, and changes the object
+         *                                  in memory, when an ability creates or updates the object. It returns a
+         *                                  WP_Error to reject the value, and then nothing is saved. It also runs
+         *                                  after Core refuses another value of the primary object. A field without
+         *                                  it cannot be written. Required with `input_schema`. Rules:
+         *                                  1. It only sets values in memory. It does not save, send email
+         *                                     or make HTTP requests.
+         *                                  2. It receives the value already cast to `input_schema`.
+         *                                  3. A null value, where `input_schema` declares null, deletes the value
+         *                                     of the field.
+         *                                  4. It writes one object: the one it receives. Data that a
+         *                                     write must keep on another object, such as a price range
+         *                                     that a variable parent derives from its variations, is
+         *                                     written by a sync that register_sync() adds. A sync runs
+         *                                     once per call after every object is saved and inside the
+         *                                     transaction of the ability.
          * }
          */
         public static function register_field(array $args): void
+        {
+        }
+        /**
+         * Whether a field input schema has one top-level JSON type name, or a non-empty
+         * `anyOf` list where each branch has one JSON type name. The REST schema check
+         * needs a known type for every branch that a value can match.
+         *
+         * @param array<string, mixed> $schema Field input schema.
+         * @return bool
+         */
+        private static function input_schema_has_type(array $schema): bool
+        {
+        }
+        /**
+         * Find the first nested schema under `properties`, `patternProperties`, `additionalProperties`, `items`,
+         * `anyOf`, `oneOf` or `allOf` whose `type` is a list.
+         *
+         * @param array<string, mixed> $schema Field schema.
+         * @param string               $path   Path of the schema, such as `properties.size`.
+         * @return string|null Path of the first schema with a list of types, or null when there is none.
+         */
+        private static function find_nested_type_list(array $schema, string $path = ''): ?string
         {
         }
         /**
@@ -74733,8 +76550,10 @@ namespace Automattic\WooCommerce\Abilities {
          * @param array $args {
          *     Filter arguments.
          *
-         *     @type string   $resource  Resource whose list ability applies the filters. Core's `products-query` and
-         *                               `orders-query` apply the filters of `product` and `order`. The list ability
+         *     @type string   $resource  Resource whose list ability applies the filters. Core's `products-query`,
+         *                               `orders-query` and `customers-query` apply the filters of `product`, `order`
+         *                               and `customer`. A `customer` filter returns only `include_ids`, which are
+         *                               user IDs, so it matches registered customers only. The list ability
          *                               of another resource must call `get_query_args()` and `add_query_filters_schema()` itself.
          *     @type string   $namespace Slug of the extension that owns the filter, such as `subscriptions`.
          *     @type string   $filter    Filter name inside the namespace, such as `subscribable`.
@@ -74743,7 +76562,8 @@ namespace Automattic\WooCommerce\Abilities {
          *                               a `meta_query`, for products also a `tax_query`, `include_ids` or
          *                               `exclude_ids`. Core adds each one to the query with AND. Return a
          *                               WP_Error to refuse the value. A `tax_query` is accepted only for
-         *                               `product`. Any other key, or a `tax_query` for another resource, fails the call.
+         *                               `product`. Any other key, a `tax_query` for another resource, or a key other
+         *                               than `include_ids` for `customer`, fails the call.
          *                               `include_ids` and `exclude_ids` are lists of object IDs. Use them for
          *                               data that is not meta, such as order items or a table of the extension:
          *                               query that data and return the IDs that match. Core keeps the IDs that
@@ -74772,7 +76592,7 @@ namespace Automattic\WooCommerce\Abilities {
         /**
          * Get the query arguments of the filters in the input of a list ability.
          * Each key holds one clause for each filter, so `array_merge_recursive()`
-         * adds them to WP_Query or wc_get_orders() arguments with AND. `post__in`
+         * adds them to WP_Query, wc_get_orders() or WP_User_Query arguments with AND. `post__in`
          * holds the IDs that every `include_ids` filter returned, without the IDs
          * that any `exclude_ids` filter returned, or `0` when none remain, because
          * an empty `post__in` does not filter. Without `include_ids`, the excluded
@@ -74803,15 +76623,14 @@ namespace Automattic\WooCommerce\Abilities {
          * Call it inside the `woocommerce_extensible_abilities_init` action. Validators
          * run only when the `extensible_abilities` feature is on.
          *
-         * Use a field `update_callback` to refuse a bad value of one field. It runs
+         * Use a field `set_callback` to refuse a bad value of one field. It runs
          * only when the input sends that field. Use a validator to refuse a change as
          * a whole. It runs on every change of the resource, also when the input sends
          * no extension fields. For example, a validator refuses a product change that
          * would break a subscription plan.
          *
-         * Core's product abilities run validators. Core's order abilities keep their
-         * trunk write for now, so validators for `order` run only in the
-         * ActionableAbility classes of extensions.
+         * Core's product abilities and order-delete run validators. The other order
+         * abilities of Core run none for now.
          *
          * @since 11.3.0
          *
@@ -74820,11 +76639,30 @@ namespace Automattic\WooCommerce\Abilities {
          *
          *     @type string   $resource  Resource that an ActionableAbility changes, such as `product`.
          *     @type string   $namespace Slug of the extension that owns the validator, such as `subscriptions`.
-         *     @type callable $callback  Receives the changed object and the ability, after Core's changes and the
-         *                               field callbacks, before the one save. It returns a WP_Error to refuse the
-         *                               change, and then nothing is saved. The error gets the namespace in its
-         *                               data, and the 400 status when it has no status. Its message can name the
-         *                               ability or screen to use instead. Rules:
+         *     @type callable $callback  Receives the changed object, the ability and `array $context`, after Core's
+         *                               changes and the field callbacks, before the one save. A callback that only
+         *                               needs the object or the ability can take fewer arguments.
+         *                               `$context['primary']` is the primary object of the call. It differs from the
+         *                               changed object when the object is a variation that the call saves through
+         *                               its parent. On product-create that parent is not saved yet, so the variation
+         *                               has no parent ID and a rule reads the parent from here.
+         *                               `$context['deleting']` is true when the call deletes or trashes the object,
+         *                               such as a variation of a deleted parent, or an item with `delete` in the
+         *                               `variations` input. `$context['objects']` is every object the call saves,
+         *                               the primary object first, with the field writes of all of them applied, so
+         *                               a rule can compare a variation with the other variations of the same call.
+         *                               `$context['objects_to_delete']` is every object the call deletes or
+         *                               trashes. It returns a WP_Error to refuse the change, and then nothing is
+         *                               saved. The other validators still run, and the client gets every refusal in
+         *                               one error. The client sees the code prefixed with the namespace, as
+         *                               `<namespace>:<code>`. A code that another validator in the same namespace
+         *                               already used gets a numeric suffix, as `<namespace>:<code>:2`. The error
+         *                               gets the namespace in its data, and the 400 status when it has no status.
+         *                               Its message can name the ability or screen to use instead. Validators also
+         *                               run after a field callback or Core refuses a value, so the client gets every
+         *                               refusal together, with all messages in the first one. After a Core refusal
+         *                               they run on the primary object only, which keeps the values Core refused at
+         *                               their old values. Rules:
          *                               1. It only reads. It does not change the object, save, send email or
          *                                  make HTTP requests.
          *                               2. It checks the ability name when the extension's own abilities
@@ -74835,10 +76673,123 @@ namespace Automattic\WooCommerce\Abilities {
         {
         }
         /**
+         * Register a sync on a resource. A sync runs once per ability call, after
+         * every object of the call is saved, and writes what the saved objects imply
+         * elsewhere, such as the price range a variable parent derives from its
+         * variations, or a row in a table of the extension.
+         *
+         * Call it inside the `woocommerce_extensible_abilities_init` action. Syncs
+         * run only when the `extensible_abilities` feature is on, inside the
+         * transaction of the ActionableAbility.
+         *
+         * A sync registered for a resource runs only when an object of that resource
+         * was saved, deleted or trashed in the call. It runs once per call, not once per
+         * object. The saved objects can belong to more than one resource, so a sync
+         * reads the objects it owns and ignores the rest.
+         *
+         * @since 11.4.0
+         *
+         * @param array $args {
+         *     Sync arguments.
+         *
+         *     @type string   $resource  Resource that an ActionableAbility saves, such as `product`.
+         *     @type string   $namespace Slug of the extension that owns the sync, such as `subscriptions`.
+         *     @type callable $callback  Receives `\WC_Data[] $saved`, the ActionableAbility and `array $context`.
+         *                               `$saved` is every saved object of the call, the primary object first
+         *                               unless the call deleted it.
+         *                               `$context['deleted']` is every object the call deleted for good, as it
+         *                               was before the delete, with its ID. `$context['trashed']` is every object
+         *                               the call moved to the trash; it can be restored, so a sync keeps what a
+         *                               restore needs. And
+         *                               `$context['input']` is the input of the call, so a sync can skip work
+         *                               when the call did not write its fields. It returns a WP_Error to
+         *                               refuse, and then every save of the call is undone. A thrown exception
+         *                               refuses it too. The error gets the namespace in its data, and the 400
+         *                               status when it has no status, as a validator's error does. A sync must not
+         *                               send email or make HTTP requests, because an undo does not reach outside
+         *                               the database.
+         * }
+         */
+        public static function register_sync(array $args): void
+        {
+        }
+        /**
+         * Register a prime callback on a resource. Before an ability formats a list
+         * of objects of the resource, Core calls every prime callback of the
+         * resource once, with the full list. An extension loads the data of its
+         * fields for the whole list in one query, keeps it in its own cache, and
+         * its get_callback reads from there.
+         *
+         * Call it inside the `woocommerce_extensible_abilities_init` action. Prime
+         * callbacks run only when the `extensible_abilities` feature is on, in the
+         * order they were registered.
+         *
+         * @since 11.4.0
+         *
+         * @param array $args {
+         *     Prime arguments.
+         *
+         *     @type string   $resource  Resource that an ability formats, such as `product`.
+         *     @type string   $namespace Slug of the extension that owns the callback, such as `google`.
+         *     @type callable $callback  Receives `object[] $objects`, every object the ability formats. The
+         *                               callback skips the objects it does not need. Core ignores the
+         *                               return value. When it throws, Core logs the error and formats
+         *                               the objects anyway, so the get_callback must still load its
+         *                               data for an object that is not in the cache. Core calls prime
+         *                               callbacks only on reads, not on writes. Key the cache by object ID,
+         *                               and remove the entry of an object when the object is saved, for
+         *                               example on `woocommerce_update_product`. Otherwise a write after a
+         *                               read in the same request returns the old value. Empty the cache at the start of
+         *                               every call, so a failed load leaves no old entries.
+         * }
+         */
+        public static function register_prime(array $args): void
+        {
+        }
+        /**
+         * Call every prime callback of a resource with the objects that an ability
+         * is about to format. A callback that throws is logged, and the next one runs.
+         * An extension that registers its own resource calls it from its list
+         * abilities before add_fields_to_object(), as Core's abilities do.
+         *
+         * @since 11.4.0
+         *
+         * @param string   $resource_name Resource.
+         * @param object[] $objects       Objects to format.
+         */
+        public static function prime(string $resource_name, array $objects): void
+        {
+        }
+        /**
+         * Log an error from an extension callback. A logger that throws does not
+         * stop the ability.
+         *
+         * @param string $message Message to log.
+         */
+        private static function log_error(string $message): void
+        {
+        }
+        /**
+         * Check the arguments of a validator, a sync or a prime callback, and report
+         * the first problem with wc_doing_it_wrong().
+         *
+         * @param array  $args    Validator, sync or prime arguments.
+         * @param string $method  Method that registers the callback.
+         * @param string $kind    `validator`, `sync` or `prime callback`, for the message.
+         * @param string $version Version that added the method.
+         * @return bool Whether the arguments are valid.
+         */
+        private static function check_callback_args(array $args, string $method, string $kind, string $version): bool
+        {
+        }
+        /**
          * Add the field values of an object to its formatted output, under
          * `extensions.<namespace>.<field>`. A value is cast to its schema type, so
-         * `'12'` becomes `12` for an integer field. A field that throws or returns a
-         * value that its schema does not allow is left out. A namespace with no
+         * `'12'` becomes `12` for an integer field. A field that returns null is
+         * left out. Any other value that its output schema
+         * does not allow returns a `woocommerce_ability_field_output_invalid` error,
+         * and a get_callback that throws returns a `woocommerce_ability_extension_failed`
+         * error. The ability returns the error. A namespace with no
          * values is left out, and `extensions` is left out when no namespace has
          * values or the feature is off.
          *
@@ -74847,24 +76798,64 @@ namespace Automattic\WooCommerce\Abilities {
          * @param array<string, mixed> $output   Formatted object.
          * @param string               $resource_name Resource.
          * @param object               $subject  Object to read.
-         * @return array<string, mixed>
+         * @return array<string, mixed>|\WP_Error
          */
-        public static function add_fields_to_object(array $output, string $resource_name, $subject): array
+        public static function add_fields_to_object(array $output, string $resource_name, $subject)
+        {
+        }
+        /**
+         * Whether a field applies to an object, from the `object_types` of the field.
+         *
+         * @since 11.4.0
+         *
+         * @param array<string, mixed> $args    Field arguments from `register_field()`.
+         * @param mixed                $subject The object. It must have a `get_type()` method.
+         * @return bool
+         */
+        public static function field_applies_to(array $args, $subject): bool
+        {
+        }
+        /**
+         * The type of an object, from its `get_type()` method.
+         *
+         * @since 11.4.0
+         *
+         * @param mixed $subject The object. It must have a `get_type()` method.
+         * @return string
+         */
+        public static function get_object_type($subject): string
         {
         }
         /**
          * Add the `extensions` property to an object schema when the feature is on.
          * It lists each namespace with its fields. Call it after the
          * `woocommerce_extensible_abilities_init` action, when the ability builds its
-         * schema. The schema stays unchanged when no field is registered for the resource.
+         * schema. The schema stays unchanged when the resource has no readable field.
          *
          * @since 11.3.0
          *
-         * @param array<string, mixed> $schema   Object schema.
+         * @param array<string, mixed> $schema        Object schema.
          * @param string               $resource_name Resource.
+         * @param callable|null        $field_filter  Optional. Gets the arguments of a field and returns whether the schema lists it.
          * @return array<string, mixed>
          */
-        public static function add_fields_schema(array $schema, string $resource_name): array
+        public static function add_fields_schema(array $schema, string $resource_name, ?callable $field_filter = null): array
+        {
+        }
+        /**
+         * The schema of the `extensions` input of a resource. It lists the fields
+         * that have a set_callback, each with its input schema as declared, and says
+         * which object types a field with `object_types` applies to. ActionableAbility adds it to the input schema of every
+         * ability that takes extensions. An ability that writes other objects of the resource in the same
+         * call, such as the variations of a product, adds it to their input too.
+         *
+         * @since 11.4.0
+         *
+         * @param string        $resource_name Resource.
+         * @param callable|null $field_filter  Optional. Gets the arguments of a field and returns whether the schema lists it.
+         * @return array<string, mixed>
+         */
+        public static function get_input_schema(string $resource_name, ?callable $field_filter = null): array
         {
         }
         /**
@@ -74892,14 +76883,84 @@ namespace Automattic\WooCommerce\Abilities {
         {
         }
         /**
-         * Whether a value matches its field schema. A value other than null that
-         * does not match is logged and reported one time for each field.
+         * Whether a resource is registered.
          *
-         * @param array<string, mixed> $args  Field arguments.
-         * @param mixed                $value Value that the get_callback returned.
+         * @internal
+         *
+         * @since 11.4.0
+         *
+         * @param string $resource_name Resource.
          * @return bool
          */
-        private static function matches_schema(array $args, $value): bool
+        public static function is_resource_registered(string $resource_name): bool
+        {
+        }
+        /**
+         * Syncs of a resource.
+         *
+         * @internal
+         *
+         * @param string $resource_name Resource.
+         * @return array<int, array<string, mixed>>
+         */
+        public static function get_syncs(string $resource_name): array
+        {
+        }
+        /**
+         * Mark an error from a write that saved before it failed. The message names
+         * the saved object, because MCP clients get the message and not the data.
+         * The data gets `saved` set to true and the `id` of the object.
+         *
+         * @internal
+         *
+         * @param \WP_Error            $error         Error after the save.
+         * @param string               $resource_name Resource, such as product.
+         * @param int                  $id            ID of the saved object.
+         * @param array<string, mixed> $data          More data to add.
+         * @return \WP_Error
+         */
+        public static function saved_write_error(\WP_Error $error, string $resource_name, int $id, array $data = array()): \WP_Error
+        {
+        }
+        /**
+         * The error for a field value that does not match its schema. It is also
+         * reported with wc_doing_it_wrong(), so the extension developer sees it in the log.
+         *
+         * @param array<string, mixed> $args  Field arguments.
+         * @param \WP_Error            $error Error of the schema check.
+         * @return \WP_Error
+         */
+        private static function field_output_invalid_error(array $args, \WP_Error $error): \WP_Error
+        {
+        }
+        /**
+         * The error for a get_callback that throws. The exception text goes to the
+         * log through wc_doing_it_wrong(), and stays out of the response.
+         *
+         * @param array<string, mixed> $args      Field arguments.
+         * @param \Throwable           $exception Exception that the get_callback threw.
+         * @return \WP_Error
+         */
+        private static function field_callback_failed_error(array $args, \Throwable $exception): \WP_Error
+        {
+        }
+        /**
+         * Send an empty array for an `object` as an empty object, at any depth.
+         * rest_sanitize_value_from_schema() turns every object into an array, so a
+         * callback cannot send `{}` by itself. A part with no schema stays as it is.
+         * The nested schemas of every `allOf` branch, and of the `anyOf` and `oneOf`
+         * branch that the sanitized value matches, apply too, after the schema's own.
+         * A value that matches no branch stays as it is. An empty array fits both an
+         * `object` and an `array` branch, so it takes the first `anyOf` branch, and
+         * under a `oneOf` it stays as it is. Only one level of `allOf`, `anyOf` and
+         * `oneOf` branches is read, so a combinator inside a branch is not followed.
+         * When more than one branch declares the same property, the first one is used.
+         *
+         * @param mixed                $value  Sanitized value.
+         * @param array<string, mixed> $schema Schema of the value.
+         * @return mixed The value for the JSON output.
+         */
+        private static function prepare_json_value($value, array $schema)
         {
         }
     }
@@ -77535,7 +79596,7 @@ namespace Automattic\WooCommerce\Admin\API {
          * Save notice dismiss information in user meta.
          *
          * @param WP_REST_Request $request Request object.
-         * @return WP_REST_Response|WP_Error
+         * @return \WP_REST_Response|\WP_Error
          */
         public function dissmiss_notice($request)
         {
@@ -78777,7 +80838,7 @@ namespace Automattic\WooCommerce\Admin\API {
          * Check if a given request has access to read a custom attribute.
          *
          * @param  WP_REST_Request $request Full details about the request.
-         * @return WP_Error|boolean
+         * @return \WP_Error|bool
          */
         public function get_custom_attribute_permissions_check($request)
         {
@@ -78867,8 +80928,8 @@ namespace Automattic\WooCommerce\Admin\API {
         /**
          * Get all attributes, with support for searching (which includes custom attributes).
          *
-         * @param WP_REST_Request $request The API request.
-         * @return WP_REST_Response
+         * @param \WP_REST_Request<array<string, mixed>> $request The API request.
+         * @return \WP_REST_Response
          */
         public function get_items($request)
         {
@@ -79970,7 +82031,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
          *
          * @see get_data
          * @param array $query_args Query parameters.
-         * @return stdClass|WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
+         * @return \stdClass|\WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
          */
         public function get_noncached_data($query_args)
         {
@@ -80054,9 +82115,9 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
          *
          * They are pre-sorted in SQL, but after adding gaps, they need to be sorted including the added ones.
          *
-         * @param stdClass $data      Data object, must contain an array under $data->intervals.
-         * @param string   $sort_by   Ordering property.
-         * @param string   $direction DESC/ASC.
+         * @param \stdClass $data      Data object, must contain an array under $data->intervals.
+         * @param string    $sort_by   Ordering property.
+         * @param string    $direction DESC/ASC.
          */
         protected function sort_intervals(&$data, $sort_by, $direction)
         {
@@ -80074,12 +82135,12 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
         /**
          * Fills in interval gaps from DB with 0-filled objects.
          *
-         * @param array    $db_intervals   Array of all intervals present in the db.
-         * @param DateTime $start_datetime Start date.
-         * @param DateTime $end_datetime   End date.
-         * @param string   $time_interval  Time interval, e.g. day, week, month.
-         * @param stdClass $data           Data with SQL extracted intervals.
-         * @return stdClass
+         * @param array     $db_intervals   Array of all intervals present in the db.
+         * @param \DateTime $start_datetime Start date.
+         * @param \DateTime $end_datetime   End date.
+         * @param string    $time_interval  Time interval, e.g. day, week, month.
+         * @param \stdClass $data           Data with SQL extracted intervals.
+         * @return \stdClass
          */
         protected function fill_in_missing_intervals($db_intervals, $start_datetime, $end_datetime, $time_interval, &$data)
         {
@@ -80097,13 +82158,13 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
         /**
          * Removes extra records from intervals so that only requested number of records get returned.
          *
-         * @param stdClass $data           Data from whose intervals the records get removed.
-         * @param int      $page_no        Offset requested by the user.
-         * @param int      $items_per_page Number of records requested by the user.
-         * @param int      $db_interval_count Database interval count.
-         * @param int      $expected_interval_count Expected interval count on the output.
-         * @param string   $order_by Order by field.
-         * @param string   $order ASC or DESC.
+         * @param \stdClass $data           Data from whose intervals the records get removed.
+         * @param int       $page_no        Offset requested by the user.
+         * @param int       $items_per_page Number of records requested by the user.
+         * @param int       $db_interval_count Database interval count.
+         * @param int       $expected_interval_count Expected interval count on the output.
+         * @param string    $order_by Order by field.
+         * @param string    $order ASC or DESC.
          */
         protected function remove_extra_records(&$data, $page_no, $items_per_page, $db_interval_count, $expected_interval_count, $order_by, $order)
         {
@@ -80199,10 +82260,10 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
          *
          * E.g. if there are db records for only Tuesday and Thursday this week, the actual week interval is [Mon, Sun], not [Tue, Thu].
          *
-         * @param DateTime $start_datetime Start date.
-         * @param DateTime $end_datetime End date.
-         * @param string   $time_interval Time interval, e.g. day, week, month.
-         * @param array    $intervals Array of intervals extracted from SQL db.
+         * @param \DateTime $start_datetime Start date.
+         * @param \DateTime $end_datetime End date.
+         * @param string    $time_interval Time interval, e.g. day, week, month.
+         * @param array     $intervals Array of intervals extracted from SQL db.
          */
         protected function update_interval_boundary_dates($start_datetime, $end_datetime, $time_interval, &$intervals)
         {
@@ -80688,7 +82749,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports\Categories {
          * @override ReportsDataStore::get_noncached_data()
          *
          * @param array $query_args Query parameters.
-         * @return stdClass|WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
+         * @return \stdClass|\WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
          */
         public function get_noncached_data($query_args)
         {
@@ -80788,7 +82849,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
         /**
          * Prepare a report object for serialization.
          *
-         * @param stdClass        $report  Report data.
+         * @param \stdClass       $report  Report data.
          * @param WP_REST_Request $request Request object.
          * @return WP_REST_Response
          */
@@ -81036,7 +83097,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports\Coupons {
          *
          * @see get_data
          * @param array $query_args Query parameters.
-         * @return stdClass|WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
+         * @return \stdClass|\WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
          */
         public function get_noncached_data($query_args)
         {
@@ -81288,7 +83349,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
      *     // ...
      *     /**
      *      * Return your results with the help of the interval & total methods and queries.
-     *      * @return stdClass|WP_Error $data filled with your results.
+     *      * @return \stdClass|\WP_Error $data filled with your results.
      *      &ast;/
      *     public function get_noncached_stats_data( $query_args, $params, &$data, $expected_interval_count ) {
      *         $this->initialize_queries();
@@ -81341,7 +83402,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
          *
          * @see get_data
          * @param array $query_args Query parameters.
-         * @return stdClass|WP_Error Data object, or error.
+         * @return \stdClass|\WP_Error Data object, or error.
          */
         public function get_noncached_data($query_args)
         {
@@ -81422,11 +83483,11 @@ namespace Automattic\WooCommerce\Admin\API\Reports\Coupons\Stats {
          *
          * @see get_data
          * @see get_noncached_stats_data
-         * @param array    $query_args Query parameters.
-         * @param array    $params            Query limit parameters.
-         * @param stdClass $data                    Reference to the data object to fill.
-         * @param int      $expected_interval_count Number of expected intervals.
-         * @return stdClass|WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
+         * @param array     $query_args Query parameters.
+         * @param array     $params            Query limit parameters.
+         * @param \stdClass $data                    Reference to the data object to fill.
+         * @param int       $expected_interval_count Number of expected intervals.
+         * @return \stdClass|\WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
          */
         public function get_noncached_stats_data($query_args, $params, &$data, $expected_interval_count)
         {
@@ -81655,7 +83716,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
         /**
          * Adds missing segments to intervals, modifies $data.
          *
-         * @param stdClass $data Response data.
+         * @param \stdClass $data Response data.
          */
         protected function fill_in_missing_interval_segments(&$data)
         {
@@ -81793,9 +83854,9 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
         /**
          * Adds an array of segments to data->intervals object.
          *
-         * @param stdClass $data Data object representing the REST response.
-         * @param array    $intervals_query Intervals SQL query parameters.
-         * @param string   $table_name Name of the SQL table that is the main order stats table.
+         * @param \stdClass $data Data object representing the REST response.
+         * @param array     $intervals_query Intervals SQL query parameters.
+         * @param string    $table_name Name of the SQL table that is the main order stats table.
          */
         public function add_intervals_segments(&$data, $intervals_query, $table_name)
         {
@@ -82095,7 +84156,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports\Customers {
          *
          * @see get_data
          * @param array $query_args Query parameters.
-         * @return stdClass|WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
+         * @return \stdClass|\WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
          */
         public function get_noncached_data($query_args)
         {
@@ -82738,7 +84799,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports\Downloads {
          *
          * @see get_data
          * @param array $query_args Query parameters.
-         * @return stdClass|WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
+         * @return \stdClass|\WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
          */
         public function get_noncached_data($query_args)
         {
@@ -82944,11 +85005,11 @@ namespace Automattic\WooCommerce\Admin\API\Reports\Downloads\Stats {
          *
          * @see get_data
          * @see get_noncached_stats_data
-         * @param array    $query_args Query parameters.
-         * @param array    $params                  Query limit parameters.
-         * @param stdClass $data                    Reference to the data object to fill.
-         * @param int      $expected_interval_count Number of expected intervals.
-         * @return stdClass|WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
+         * @param array     $query_args Query parameters.
+         * @param array     $params                  Query limit parameters.
+         * @param \stdClass $data                    Reference to the data object to fill.
+         * @param int       $expected_interval_count Number of expected intervals.
+         * @return \stdClass|\WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
          */
         public function get_noncached_stats_data($query_args, $params, &$data, $expected_interval_count)
         {
@@ -83008,7 +85069,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports\Export {
          *
          * @var string
          */
-        protected $rest_base = 'reports/(?P<type>[a-z]+)/export';
+        protected $rest_base = 'reports/(?P<type>[a-z-]+)/export';
         /**
          * Register routes.
          */
@@ -83623,7 +85684,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports\Orders {
          *
          * @see get_data
          * @param array $query_args Query parameters.
-         * @return stdClass|WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
+         * @return \stdClass|\WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
          */
         public function get_noncached_data($query_args)
         {
@@ -83970,7 +86031,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports\Orders\Stats {
          * @param array    $params                  Query limit parameters.
          * @param \stdClass $data                    Reference to the data object to fill.
          * @param int      $expected_interval_count Number of expected intervals.
-         * @return \stdClass|WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
+         * @return \stdClass|\WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
          */
         public function get_noncached_stats_data($query_args, $params, &$data, $expected_interval_count)
         {
@@ -84841,7 +86902,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports\Products {
          *
          * @see get_data
          * @param array $query_args Query parameters.
-         * @return stdClass|WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
+         * @return \stdClass|\WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
          */
         public function get_noncached_data($query_args)
         {
@@ -85069,11 +87130,11 @@ namespace Automattic\WooCommerce\Admin\API\Reports\Products\Stats {
          *
          * @see get_data
          * @see get_noncached_stats_data
-         * @param array    $query_args Query parameters.
-         * @param array    $params                  Query limit parameters.
-         * @param stdClass $data                    Reference to the data object to fill.
-         * @param int      $expected_interval_count Number of expected intervals.
-         * @return stdClass|WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
+         * @param array     $query_args Query parameters.
+         * @param array     $params                  Query limit parameters.
+         * @param \stdClass $data                    Reference to the data object to fill.
+         * @param int       $expected_interval_count Number of expected intervals.
+         * @return \stdClass|\WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
          */
         public function get_noncached_stats_data($query_args, $params, &$data, $expected_interval_count)
         {
@@ -85593,6 +87654,513 @@ namespace Automattic\WooCommerce\Admin\API\Reports\Stock\Stats {
         }
     }
 }
+namespace Automattic\WooCommerce\Admin\API\Reports\StockNotifications {
+    /**
+     * REST API Reports stock notifications controller class.
+     *
+     * @internal
+     */
+    class Controller extends \Automattic\WooCommerce\Admin\API\Reports\GenericController implements \Automattic\WooCommerce\Admin\API\Reports\ExportableInterface
+    {
+        /**
+         * Route base.
+         *
+         * @var string
+         */
+        protected $rest_base = 'reports/stock-notifications';
+        /**
+         * Get data from `'stock-notifications'` GenericQuery.
+         *
+         * @override GenericController::get_datastore_data()
+         *
+         * @param array $query_args Query arguments.
+         * @return mixed Results from the data store.
+         */
+        protected function get_datastore_data($query_args = array())
+        {
+        }
+        /**
+         * Maps query arguments from the REST request.
+         *
+         * @param \WP_REST_Request<array<string, mixed>> $request Request array.
+         * @return array
+         */
+        protected function prepare_reports_query($request)
+        {
+        }
+        /**
+         * Prepare a report data item for serialization.
+         *
+         * @param array                                 $report  Report data item as returned from Data Store.
+         * @param \WP_REST_Request<array<string, mixed>> $request Request object.
+         * @return \WP_REST_Response
+         */
+        public function prepare_item_for_response($report, $request)
+        {
+        }
+        /**
+         * Prepare links for the request.
+         *
+         * @param array $report Report data item.
+         * @return array
+         */
+        protected function prepare_links($report)
+        {
+        }
+        /**
+         * Get the Report's schema, conforming to JSON Schema.
+         *
+         * @return array
+         */
+        public function get_item_schema()
+        {
+        }
+        /**
+         * Get the query params for collections.
+         *
+         * @return array
+         */
+        public function get_collection_params()
+        {
+        }
+        /**
+         * Get the column names for export.
+         *
+         * @return array Key value pair of Column ID => Label.
+         */
+        public function get_export_columns()
+        {
+        }
+        /**
+         * Get the column values for export.
+         *
+         * @param array $item Single report item/row.
+         * @return array Key value pair of Column ID => Row Value.
+         */
+        public function prepare_item_for_export($item)
+        {
+        }
+    }
+    /**
+     * Stock notifications report, one row per product.
+     *
+     * Metrics, per product, each on its own date column:
+     * - signups: rows created in the period, excluding pending ones. Pending rows are unconfirmed
+     *   double opt-in and get purged by DataRetentionController, so counting them would shrink history.
+     *   Cancelled rows still count on their creation date.
+     * - notifications_sent: rows notified in the period, like the stats report.
+     * - customers: distinct emails among the period's sign-ups.
+     *
+     * The product is the one the customer signed up for, so a variation is its own row.
+     *
+     * The table stores UTC dates while the base class assumes site-time columns, so the date handling
+     * below converts at query time. Intervals use the current UTC offset, which mis-buckets the hour
+     * around a DST switch. Accepted for sign-up counts; the fix would be local-time columns, like wc_order_stats.
+     */
+    class DataStore extends \Automattic\WooCommerce\Admin\API\Reports\DataStore implements \Automattic\WooCommerce\Admin\API\Reports\DataStoreInterface
+    {
+        /**
+         * Table used to get the data.
+         *
+         * @override ReportsDataStore::$table_name
+         *
+         * @var string
+         */
+        protected static $table_name = 'wc_stock_notifications';
+        /**
+         * Cache identifier.
+         *
+         * @override ReportsDataStore::$cache_key
+         *
+         * @var string
+         */
+        protected $cache_key = 'stock_notifications';
+        /**
+         * Transient version group for this report's cache, so sign-up changes don't clear other reports.
+         */
+        const CACHE_VERSION_GROUP = 'woocommerce_reports_stock_notifications';
+        /**
+         * Data store context used to pass to filters.
+         *
+         * @override ReportsDataStore::$context
+         *
+         * @var string
+         */
+        protected $context = 'stock_notifications';
+        /**
+         * Date field name.
+         *
+         * @override ReportsDataStore::$date_column_name
+         *
+         * @var string
+         */
+        protected $date_column_name = 'date_created_gmt';
+        /**
+         * Mapping columns to data type to return correct response types.
+         *
+         * @override ReportsDataStore::$column_types
+         *
+         * @var array
+         */
+        protected $column_types = array('product_id' => 'intval', 'signups' => 'intval', 'notifications_sent' => 'intval', 'customers' => 'intval');
+        /**
+         * Assign report columns once full table name has been assigned.
+         *
+         * The metrics depend on the period, so get_noncached_data() fills them in.
+         *
+         * @override ReportsDataStore::assign_report_columns()
+         *
+         * @return void
+         */
+        protected function assign_report_columns()
+        {
+        }
+        /**
+         * Returns the SQL condition for each metric in the period, keyed by metric.
+         *
+         * @param array $query_args Query parameters.
+         * @return array<string, string>
+         */
+        protected function get_metric_conditions($query_args)
+        {
+        }
+        /**
+         * Formats a site-time date as a UTC SQL datetime string.
+         *
+         * @param \DateTime $datetime Date in the site timezone.
+         * @return string
+         */
+        protected function get_utc_datetime_string($datetime)
+        {
+        }
+        /**
+         * Returns SQL that shifts a UTC date column to site time, using the current UTC offset.
+         *
+         * @param string $table_name Table name.
+         * @param string $column     Date column name.
+         * @return string
+         */
+        protected function get_local_datetime_sql($table_name, $column)
+        {
+        }
+        /**
+         * Returns the interval SELECT expression for a UTC date column, bucketed in site time.
+         *
+         * Reuses TimeInterval::db_datetime_format() so the ids stay in sync with TimeInterval::time_interval_id().
+         *
+         * @param string $interval   Time interval, e.g. day, week, month.
+         * @param string $table_name Table name.
+         * @param string $column     Date column name.
+         * @return string
+         */
+        protected function get_interval_sql($interval, $table_name, $column)
+        {
+        }
+        /**
+         * Fills the date WHERE clauses, converting the site-time period to UTC.
+         *
+         * @override ReportsDataStore::add_time_period_sql_params()
+         *
+         * @param array  $query_args Parameters supplied by the user.
+         * @param string $table_name Name of the db table relevant for the date constraint.
+         * @return void
+         */
+        protected function add_time_period_sql_params($query_args, $table_name)
+        {
+        }
+        /**
+         * Fills the interval SELECT and date WHERE clauses, bucketing UTC dates in site time.
+         *
+         * @override ReportsDataStore::add_intervals_sql_params()
+         *
+         * @param array  $query_args Parameters supplied by the user.
+         * @param string $table_name Name of the db table relevant for the date constraint.
+         * @return void
+         */
+        protected function add_intervals_sql_params($query_args, $table_name)
+        {
+        }
+        /**
+         * Updates the interval query for pagination, converting the page's date range to UTC.
+         *
+         * The parent writes site-time bounds into the interval query when ordering by date.
+         * `adj_after` and `adj_before` stay in site time for fill_in_missing_intervals().
+         *
+         * @override ReportsDataStore::update_intervals_sql_params()
+         *
+         * @param array  $query_args              Query arguments.
+         * @param int    $db_interval_count       Database interval count.
+         * @param int    $expected_interval_count Expected interval count on the output.
+         * @param string $table_name              Name of the db table relevant for the date constraint.
+         * @return void
+         */
+        protected function update_intervals_sql_params(&$query_args, $db_interval_count, $expected_interval_count, $table_name)
+        {
+        }
+        /**
+         * Get the default query arguments to be used by get_data().
+         * These defaults are only partially applied when used via REST API, as that has its own defaults.
+         *
+         * @override ReportsDataStore::get_default_query_vars()
+         *
+         * @return array Query parameters.
+         */
+        public function get_default_query_vars()
+        {
+        }
+        /**
+         * Clear the cached Stock notifications report data, leaving other reports cached.
+         *
+         * @internal
+         */
+        public static function invalidate_cache(): void
+        {
+        }
+        /**
+         * Get the current version of this report's cache.
+         *
+         * @internal
+         * @return string
+         */
+        public static function get_cache_version(): string
+        {
+        }
+        /**
+         * Include this report's cache version, so invalidate_cache() expires only these entries.
+         *
+         * @override ReportsDataStore::get_cache_key()
+         *
+         * @param array $params Query parameters.
+         * @return string
+         */
+        protected function get_cache_key($params)
+        {
+        }
+        /**
+         * Returns the report data based on normalized parameters.
+         * Will be called by `get_data` if there is no data in cache.
+         *
+         * @override ReportsDataStore::get_noncached_data()
+         *
+         * @see get_data
+         * @param array $query_args Query parameters.
+         * @return \stdClass|\WP_Error Data object `{ data: array, total: int, pages: int, page_no: int }`, or error.
+         */
+        public function get_noncached_data($query_args)
+        {
+        }
+        /**
+         * Adds product name, permalink and edit link to each row, loading all products at once.
+         *
+         * @param array $rows       Report rows.
+         * @param array $query_args Query parameters.
+         * @return void
+         */
+        protected function include_extended_info(&$rows, $query_args)
+        {
+        }
+        /**
+         * Initialize query objects.
+         *
+         * @return void
+         */
+        protected function initialize_queries()
+        {
+        }
+    }
+}
+namespace Automattic\WooCommerce\Admin\API\Reports\StockNotifications\Stats {
+    /**
+     * REST API Reports stock notifications stats controller class.
+     *
+     * @internal
+     */
+    class Controller extends \Automattic\WooCommerce\Admin\API\Reports\GenericStatsController
+    {
+        /**
+         * Route base.
+         *
+         * @var string
+         */
+        protected $rest_base = 'reports/stock-notifications/stats';
+        /**
+         * Maps query arguments from the REST request.
+         *
+         * @param \WP_REST_Request<array<string, mixed>> $request Request array.
+         * @return array
+         */
+        protected function prepare_reports_query($request)
+        {
+        }
+        /**
+         * Get data from `'stock-notifications-stats'` GenericQuery.
+         *
+         * @override GenericController::get_datastore_data()
+         *
+         * @param array $query_args Query arguments.
+         * @return mixed Results from the data store.
+         */
+        protected function get_datastore_data($query_args = array())
+        {
+        }
+        /**
+         * Prepare a report data item for serialization.
+         *
+         * @param array                                 $report  Report data item as returned from Data Store.
+         * @param \WP_REST_Request<array<string, mixed>> $request Request object.
+         * @return \WP_REST_Response
+         */
+        public function prepare_item_for_response($report, $request)
+        {
+        }
+        /**
+         * Get the Report's item properties schema.
+         * Will be used by `get_item_schema` as `totals` and `subtotals`.
+         *
+         * @return array
+         */
+        protected function get_item_properties_schema()
+        {
+        }
+        /**
+         * Get the Report's schema, conforming to JSON Schema.
+         * It does not have the segments as in GenericStatsController.
+         *
+         * @return array
+         */
+        public function get_item_schema()
+        {
+        }
+        /**
+         * Get the query params for collections.
+         *
+         * @return array
+         */
+        public function get_collection_params()
+        {
+        }
+    }
+    /**
+     * Stock notifications stats report: totals plus per-interval subtotals.
+     *
+     * - signups, notifications_sent, customers: same definitions as the per-product report, each
+     *   bucketed on its own date column. date_notified_gmt is overwritten on re-send, so a re-send
+     *   moves the count to the new date rather than adding to it. Customers are distinct within each
+     *   interval and within the totals, so interval values don't add up to the total.
+     * - products_count: products with sign-ups or notifications sent in the period, i.e. the per-product report's rows.
+     */
+    class DataStore extends \Automattic\WooCommerce\Admin\API\Reports\StockNotifications\DataStore implements \Automattic\WooCommerce\Admin\API\Reports\DataStoreInterface
+    {
+        use \Automattic\WooCommerce\Admin\API\Reports\StatsDataStoreTrait;
+        /**
+         * Mapping columns to data type to return correct response types.
+         *
+         * @override StockNotificationsDataStore::$column_types
+         *
+         * @var array
+         */
+        protected $column_types = array('date_start' => 'strval', 'date_end' => 'strval', 'date_start_gmt' => 'strval', 'date_end_gmt' => 'strval', 'signups' => 'intval', 'notifications_sent' => 'intval', 'customers' => 'intval', 'products_count' => 'intval');
+        /**
+         * SQL columns to select in the db query.
+         *
+         * @override StockNotificationsDataStore::$report_columns
+         *
+         * @var array
+         */
+        protected $report_columns;
+        /**
+         * Data store context used to pass to filters.
+         *
+         * @override StockNotificationsDataStore::$context
+         *
+         * @var string
+         */
+        protected $context = 'stock_notifications_stats';
+        /**
+         * Cache identifier.
+         *
+         * @override StockNotificationsDataStore::$cache_key
+         *
+         * @var string
+         */
+        protected $cache_key = 'stock_notifications_stats';
+        /**
+         * Assign report columns once full table name has been assigned.
+         *
+         * These run on the date_created_gmt series, whose WHERE clause already excludes pending rows.
+         *
+         * @override StockNotificationsDataStore::assign_report_columns()
+         *
+         * @return void
+         */
+        protected function assign_report_columns()
+        {
+        }
+        /**
+         * Get the default query arguments to be used by get_data().
+         * These defaults are only partially applied when used via REST API, as that has its own defaults.
+         *
+         * @override StockNotificationsDataStore::get_default_query_vars()
+         *
+         * @return array Query parameters.
+         */
+        public function get_default_query_vars()
+        {
+        }
+        /**
+         * Fills the interval and totals queries for the sign-ups series.
+         *
+         * @param array $query_args Query arguments supplied by the user.
+         * @return void
+         */
+        protected function update_sql_query_params($query_args)
+        {
+        }
+        /**
+         * Returns the report data based on normalized parameters.
+         * Will be called by `get_data` if there is no data in cache.
+         *
+         * Runs the standard interval flow for sign-ups, then merges in the metrics bucketed on other
+         * date columns and the product count.
+         *
+         * @override StockNotificationsDataStore::get_noncached_stats_data()
+         *
+         * @see get_data
+         * @see get_noncached_stats_data
+         * @param array     $query_args              Query parameters.
+         * @param array     $params                  Query limit parameters.
+         * @param \stdClass $data                   Reference to the data object to fill.
+         * @param int       $expected_interval_count Number of expected intervals.
+         * @return \stdClass|\WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
+         */
+        public function get_noncached_stats_data($query_args, $params, &$data, $expected_interval_count)
+        {
+        }
+        /**
+         * Returns the rows matching a metric condition in the query period, keyed by time interval id.
+         *
+         * Covers the whole period, not just the current page, so any page can look up its intervals.
+         *
+         * @param array  $query_args Query parameters.
+         * @param string $column     Date column the metric is bucketed on.
+         * @param string $condition  Prepared SQL condition for the metric, including the period.
+         * @return array<string, int>
+         */
+        protected function get_count_by_interval($query_args, $column, $condition)
+        {
+        }
+        /**
+         * Whether the request asks for a field, either explicitly or by not limiting fields.
+         *
+         * @param array  $query_args Query parameters.
+         * @param string $field      Field name.
+         * @return bool
+         */
+        protected function is_field_requested($query_args, $field)
+        {
+        }
+    }
+}
 namespace Automattic\WooCommerce\Admin\API\Reports\Taxes {
     /**
      * REST API Reports taxes controller class.
@@ -85942,7 +88510,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports\Taxes {
          *
          * @see get_data
          * @param array $query_args Query parameters.
-         * @return stdClass|WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
+         * @return \stdClass|\WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
          */
         public function get_noncached_data($query_args)
         {
@@ -86293,11 +88861,11 @@ namespace Automattic\WooCommerce\Admin\API\Reports\Taxes\Stats {
          *
          * @see get_data
          * @see get_noncached_stats_data
-         * @param array    $query_args Query parameters.
-         * @param array    $params                  Query limit parameters.
-         * @param stdClass $data                    Reference to the data object to fill.
-         * @param int      $expected_interval_count Number of expected intervals.
-         * @return stdClass|WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
+         * @param array     $query_args Query parameters.
+         * @param array     $params                  Query limit parameters.
+         * @param \stdClass $data                    Reference to the data object to fill.
+         * @param int       $expected_interval_count Number of expected intervals.
+         * @return \stdClass|\WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
          */
         public function get_noncached_stats_data($query_args, $params, &$data, $expected_interval_count)
         {
@@ -86413,7 +88981,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
          * Converts local datetime to GMT/UTC time.
          *
          * @param string $datetime_string String representation of local datetime.
-         * @return DateTime
+         * @return \DateTime
          */
         public static function convert_local_datetime_to_gmt($datetime_string)
         {
@@ -86421,7 +88989,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
         /**
          * Returns default 'before' parameter for the reports.
          *
-         * @return DateTime
+         * @return \DateTime
          */
         public static function default_before()
         {
@@ -86429,7 +88997,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
         /**
          * Returns default 'after' parameter for the reports.
          *
-         * @return DateTime
+         * @return \DateTime
          */
         public static function default_after()
         {
@@ -86448,8 +89016,8 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
         /**
          * Returns quarter for the DateTime.
          *
-         * @param DateTime $datetime Local date & time.
-         * @return int|null
+         * @param \DateTime $datetime Local date & time.
+         * @return int
          */
         public static function quarter($datetime)
         {
@@ -86460,8 +89028,8 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
          * The first week of the year is considered to be the week containing January 1.
          * The second week starts on the next $first_day_of_week.
          *
-         * @param DateTime $datetime          Local date for which the week number is to be calculated.
-         * @param int      $first_day_of_week 0 for Sunday to 6 for Saturday.
+         * @param \DateTime $datetime          Local date for which the week number is to be calculated.
+         * @param int       $first_day_of_week 0 for Sunday to 6 for Saturday.
          * @return int
          */
         public static function simple_week_number($datetime, $first_day_of_week)
@@ -86473,8 +89041,8 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
          *
          * @see TimeInterval::simple_week_number()
          *
-         * @param DateTime $datetime          Local date for which the week number is to be calculated.
-         * @param int      $first_day_of_week 0 for Sunday to 6 for Saturday.
+         * @param \DateTime $datetime          Local date for which the week number is to be calculated.
+         * @param int       $first_day_of_week 0 for Sunday to 6 for Saturday.
          * @return int
          */
         public static function week_number($datetime, $first_day_of_week)
@@ -86483,8 +89051,8 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
         /**
          * Returns time interval id for the DateTime.
          *
-         * @param string   $time_interval Time interval type (week, day, etc).
-         * @param DateTime $datetime      Date & time.
+         * @param string    $time_interval Time interval type (week, day, etc).
+         * @param \DateTime $datetime      Date & time.
          * @return string
          */
         public static function time_interval_id($time_interval, $datetime)
@@ -86493,9 +89061,9 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
         /**
          * Calculates number of time intervals between two dates, closed interval on both sides.
          *
-         * @param DateTime $start_datetime Start date & time.
-         * @param DateTime $end_datetime End date & time.
-         * @param string   $interval Time interval increment, e.g. hour, day, week.
+         * @param \DateTime $start_datetime Start date & time.
+         * @param \DateTime $end_datetime End date & time.
+         * @param string    $interval Time interval increment, e.g. hour, day, week.
          *
          * @return int
          */
@@ -86505,9 +89073,9 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
         /**
          * Returns a new DateTime object representing the next hour start/previous hour end if reversed.
          *
-         * @param DateTime $datetime Date and time.
-         * @param bool     $reversed Going backwards in time instead of forward.
-         * @return DateTime
+         * @param \DateTime $datetime Date and time.
+         * @param bool      $reversed Going backwards in time instead of forward.
+         * @return \DateTime
          */
         public static function next_hour_start($datetime, $reversed = false)
         {
@@ -86515,9 +89083,9 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
         /**
          * Returns a new DateTime object representing the next day start, or previous day end if reversed.
          *
-         * @param DateTime $datetime Date and time.
-         * @param bool     $reversed Going backwards in time instead of forward.
-         * @return DateTime
+         * @param \DateTime $datetime Date and time.
+         * @param bool      $reversed Going backwards in time instead of forward.
+         * @return \DateTime
          */
         public static function next_day_start($datetime, $reversed = false)
         {
@@ -86529,9 +89097,9 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
          * The previous week end is the last day of the previous week at 23:59:59.
          * The start day is determined by the "start_of_week" wp_option.
          *
-         * @param DateTime $datetime Date and time.
-         * @param bool     $reversed Going backwards in time instead of forward.
-         * @return DateTime
+         * @param \DateTime $datetime Date and time.
+         * @param bool      $reversed Going backwards in time instead of forward.
+         * @return \DateTime
          */
         public static function next_week_start($datetime, $reversed = false)
         {
@@ -86539,9 +89107,9 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
         /**
          * Returns a new DateTime object representing the next month start, or previous month end if reversed.
          *
-         * @param DateTime $datetime Date and time.
-         * @param bool     $reversed Going backwards in time instead of forward.
-         * @return DateTime
+         * @param \DateTime $datetime Date and time.
+         * @param bool      $reversed Going backwards in time instead of forward.
+         * @return \DateTime
          */
         public static function next_month_start($datetime, $reversed = false)
         {
@@ -86549,9 +89117,9 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
         /**
          * Returns a new DateTime object representing the next quarter start, or previous quarter end if reversed.
          *
-         * @param DateTime $datetime Date and time.
-         * @param bool     $reversed Going backwards in time instead of forward.
-         * @return DateTime
+         * @param \DateTime $datetime Date and time.
+         * @param bool      $reversed Going backwards in time instead of forward.
+         * @return \DateTime
          */
         public static function next_quarter_start($datetime, $reversed = false)
         {
@@ -86559,9 +89127,9 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
         /**
          * Return a new DateTime object representing the next year start, or previous year end if reversed.
          *
-         * @param DateTime $datetime Date and time.
-         * @param bool     $reversed Going backwards in time instead of forward.
-         * @return DateTime
+         * @param \DateTime $datetime Date and time.
+         * @param bool      $reversed Going backwards in time instead of forward.
+         * @return \DateTime
          */
         public static function next_year_start($datetime, $reversed = false)
         {
@@ -86571,10 +89139,10 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
          *
          * E.g. for current DateTime, beginning of next day, week, quarter, etc.
          *
-         * @param DateTime $datetime      Date and time.
-         * @param string   $time_interval Time interval, e.g. week, day, hour.
-         * @param bool     $reversed Going backwards in time instead of forward.
-         * @return DateTime
+         * @param \DateTime $datetime      Date and time.
+         * @param string    $time_interval Time interval, e.g. week, day, hour.
+         * @param bool      $reversed Going backwards in time instead of forward.
+         * @return \DateTime
          */
         public static function iterate($datetime, $time_interval, $reversed = false)
         {
@@ -86651,7 +89219,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports {
          * modified in place by the date calculations.
          *
          * @param string         $timeframe Timeframe to use.  One of: last_week|last_month|last_quarter|last_6_months|last_year.
-         * @param \DateTime|null $current_date DateTime of current date to compare.
+         * @param \DateTime|null $current_date \DateTime of current date to compare.
          * @return array|false Array of start and end dates, or false for an unknown timeframe.
          */
         public static function get_timeframe_dates($timeframe, $current_date = null)
@@ -86905,7 +89473,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports\Variations {
          *
          * @see get_data
          * @param array $query_args Query parameters.
-         * @return stdClass|WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
+         * @return \stdClass|\WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
          */
         public function get_noncached_data($query_args)
         {
@@ -86966,7 +89534,7 @@ namespace Automattic\WooCommerce\Admin\API\Reports\Variations\Stats {
          *
          * @var array
          */
-        protected $param_mapping = array('variations' => 'variation_includes');
+        protected $param_mapping = array('variations' => 'variation_includes', 'products' => 'product_includes');
         /**
          * Constructor.
          */
@@ -87115,11 +89683,11 @@ namespace Automattic\WooCommerce\Admin\API\Reports\Variations\Stats {
          *
          * @see get_data
          * @see get_noncached_stats_data
-         * @param array    $query_args Query parameters.
-         * @param array    $params                  Query limit parameters.
-         * @param stdClass $data                    Reference to the data object to fill.
-         * @param int      $expected_interval_count Number of expected intervals.
-         * @return stdClass|WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
+         * @param array     $query_args Query parameters.
+         * @param array     $params                  Query limit parameters.
+         * @param \stdClass $data                    Reference to the data object to fill.
+         * @param int       $expected_interval_count Number of expected intervals.
+         * @return \stdClass|\WP_Error Data object `{ totals: *, intervals: array, total: int, pages: int, page_no: int }`, or error.
          */
         public function get_noncached_stats_data($query_args, $params, &$data, $expected_interval_count)
         {
@@ -89211,9 +91779,13 @@ namespace Automattic\WooCommerce\Admin\Features\Fulfillments {
          *
          * @var string[]
          */
-        private $provides = array(\Automattic\WooCommerce\Admin\Features\Fulfillments\FulfillmentsManager::class, \Automattic\WooCommerce\Admin\Features\Fulfillments\FulfillmentsRenderer::class, \Automattic\WooCommerce\Admin\Features\Fulfillments\FulfillmentsSettings::class, \Automattic\WooCommerce\Admin\Features\Fulfillments\OrderFulfillmentsRestController::class);
+        private $provides = array(\Automattic\WooCommerce\Admin\Features\Fulfillments\FulfillmentsManager::class, \Automattic\WooCommerce\Admin\Features\Fulfillments\FulfillmentsRenderer::class, \Automattic\WooCommerce\Admin\Features\Fulfillments\FulfillmentsSettings::class, \Automattic\WooCommerce\Admin\Features\Fulfillments\OrderFulfillmentsRestController::class, \Automattic\WooCommerce\Admin\Features\Fulfillments\FulfillmentsPrivacy::class, \Automattic\WooCommerce\Admin\Features\Fulfillments\Importer\FulfillmentsImporterRestController::class);
         /**
          * Initialize the controller.
+         *
+         * The import session cleanup listener is attached regardless of the feature flag, so a
+         * staged CSV left behind when the flag is turned off is still removed when its
+         * scheduled cleanup fires.
          *
          * @return void
          */
@@ -89326,6 +91898,31 @@ namespace Automattic\WooCommerce\Admin\Features\Fulfillments {
          * so we can track when merchants customize these templates.
          */
         private function init_email_template_tracking_hooks(): void
+        {
+        }
+        /**
+         * Hook the "Completed order" email so a store can opt out of it for fully fulfilled orders.
+         *
+         * @since 11.4.0
+         */
+        private function init_completed_order_email_hooks(): void
+        {
+        }
+        /**
+         * Skip the "Completed order" email for an order whose items have all been fulfilled.
+         *
+         * Opt-in only: the email is left as it is unless a store returns true from
+         * `woocommerce_fulfillment_suppress_completed_order_email`.
+         *
+         * @internal For exclusive usage within this class, backwards compatibility not guaranteed.
+         *
+         * @since 11.4.0
+         *
+         * @param bool  $enabled Whether the email is enabled.
+         * @param mixed $order   The order the email is about, when the email has one.
+         * @return bool Whether the email is enabled.
+         */
+        public function maybe_suppress_completed_order_email($enabled, $order): bool
         {
         }
         /**
@@ -89453,10 +92050,113 @@ namespace Automattic\WooCommerce\Admin\Features\Fulfillments {
         }
     }
     /**
+     * Wires fulfillment (shipment tracking) data into the WordPress personal-data
+     * export and erasure framework.
+     *
+     * Export appends the customer's fulfillment records onto each order in their
+     * personal-data export, through the core order exporter.
+     * Erasure redacts the tracking meta whenever an order is anonymized, which covers
+     * both the admin "Erase Personal Data" tool and the automatic retention cleanup,
+     * since both route through {@see \WC_Privacy_Erasers::remove_order_personal_data()}.
+     *
+     * Redaction writes directly to the core fulfillment tables, and the export asks the data
+     * store for soft-deleted records, which FulfillmentsDataStoreInterface does not declare. So a
+     * store swapped in through the `woocommerce_data_stores` filter owns its own erasure and
+     * whatever it returns to the export.
+     *
+     * @since 11.4.0
+     */
+    class FulfillmentsPrivacy
+    {
+        /**
+         * Register the privacy hooks.
+         *
+         * @since 11.4.0
+         */
+        public function register(): void
+        {
+        }
+        /**
+         * Whether this store ever created the fulfillment tables.
+         *
+         * Reads the marker option rather than probing with SHOW TABLES, which carries no table
+         * name for a db-routing drop-in to route on and so can be answered by the wrong dataset.
+         *
+         * @return bool
+         */
+        private function tables_exist(): bool
+        {
+        }
+        /**
+         * Append an order's fulfillment tracking data to its personal-data export entry.
+         *
+         * Hooked onto the core order exporter rather than registered as a standalone exporter,
+         * and each shipment is emitted as a single row. Core reloads and rewrites the whole
+         * accumulated export on every page, so both the item count and the row count are paid
+         * again on each remaining page, and a large order history exhausts memory.
+         *
+         * @since 11.4.0
+         *
+         * @param mixed $personal_data Name/value rows the core exporter built for the order.
+         * @param mixed $order         The order being exported.
+         * @return array
+         */
+        public function export_order_fulfillment_data($personal_data, $order): array
+        {
+        }
+        /**
+         * Read every fulfillment of an order, including soft-deleted ones.
+         *
+         * Soft-deleted records are included because their tracking meta is retained and must be
+         * covered by the access request, mirroring what the eraser clears.
+         *
+         * @param \WC_Order $order The order being exported.
+         * @return Fulfillment[]
+         * @throws \Exception If the read left a database error behind.
+         */
+        private function read_order_fulfillments(\WC_Order $order): array
+        {
+        }
+        /**
+         * Build the exportable fields for a single fulfillment.
+         *
+         * The order's items cover everything purchased, but an order can be split across
+         * several fulfillments, so the shipment-level breakdown (which items shipped where,
+         * and with what tracking) is not otherwise in the export. The labels are read inside
+         * a row already named for the shipment, so they stay short.
+         *
+         * @param Fulfillment $fulfillment The fulfillment.
+         * @param \WC_Order    $order       The order the fulfillment belongs to.
+         * @return array<int, array{name: string, value: string}>
+         */
+        private function get_fulfillment_personal_data(\Automattic\WooCommerce\Admin\Features\Fulfillments\Fulfillment $fulfillment, \WC_Order $order): array
+        {
+        }
+        /**
+         * Redact fulfillment tracking data for an order being anonymized.
+         *
+         * Includes soft-deleted fulfillments, since their tracking meta is retained in
+         * the database and a tracking number can be resolved to a delivery address.
+         *
+         * @since 11.4.0
+         *
+         * @param mixed $order The order being anonymized.
+         */
+        public function remove_fulfillment_personal_data($order): void
+        {
+        }
+    }
+    /**
      * FulfillmentsRenderer class.
      */
     class FulfillmentsRenderer
     {
+        /**
+         * Query argument that carries the selected shipping provider through to the clause filters.
+         *
+         * @var string
+         */
+        private const SHIPPING_PROVIDER_FILTER_ARG = 'fulfillment_shipping_provider';
         /**
          * Fulfillments cache, that holds the fulfillments for each order to eliminate
          * fetching fulfillment records of an order on each column render.
@@ -89667,7 +92367,23 @@ namespace Automattic\WooCommerce\Admin\Features\Fulfillments {
         {
         }
         /**
-         * Filter legacy orders by shipping provider.
+         * Inject the shipping provider filter into the HPOS orders query clauses.
+         *
+         * Restricts the orders to those with a matching fulfillment via an `IN ( subquery )`
+         * condition, instead of a materialized `post__in` id list.
+         *
+         * @since 11.4.0
+         *
+         * @param array  $clauses The query clauses (fields, join, where, etc).
+         * @param object $query   The OrdersTableQuery instance.
+         * @param array  $args    The query args.
+         * @return array The modified clauses.
+         */
+        public function filter_orders_table_clauses_by_shipping_provider($clauses, $query, $args): array
+        {
+        }
+        /**
+         * Mark the legacy orders query with the selected shipping provider.
          *
          * @since 10.7.0
          *
@@ -89677,14 +92393,42 @@ namespace Automattic\WooCommerce\Admin\Features\Fulfillments {
         {
         }
         /**
-         * Get order IDs that have fulfillments with a specific shipping provider.
+         * Inject the shipping provider filter into the legacy orders query clauses.
          *
-         * @since 10.7.0
+         * @since 11.4.0
          *
-         * @param string $shipping_provider The shipping provider key to filter by.
-         * @return array Array of order IDs.
+         * @param array     $clauses The query clauses (join, where, etc).
+         * @param \WP_Query $query   The WP_Query being filtered.
+         * @return array The modified clauses.
          */
-        private function get_order_ids_by_shipping_provider(string $shipping_provider): array
+        public function filter_legacy_orders_clauses_by_shipping_provider($clauses, $query): array
+        {
+        }
+        /**
+         * Narrow a set of order ids to those whose fulfillments use a shipping provider.
+         *
+         * Only used when the orders query can be answered without the SQL the clause filters build.
+         *
+         * @since 11.4.0
+         *
+         * @param array  $existing_restrictions The id restrictions the query already carries, if any.
+         * @param string $shipping_provider     The shipping provider key, or the `__other__` sentinel.
+         * @return array<int> The ids to restrict the query to, or `array( 0 )` when nothing matches.
+         */
+        private function restrict_ids_to_shipping_provider(array $existing_restrictions, string $shipping_provider): array
+        {
+        }
+        /**
+         * Build the prepared subquery selecting order ids whose fulfillments use a shipping provider.
+         *
+         * The returned SQL is fully prepared and safe to embed as an `IN ( ... )` subquery.
+         *
+         * @since 11.4.0
+         *
+         * @param string $shipping_provider The shipping provider key, or the `__other__` sentinel.
+         * @return string The prepared SELECT statement returning matching order ids.
+         */
+        private function get_shipping_provider_order_ids_subquery(string $shipping_provider): string
         {
         }
         /**
@@ -90022,6 +92766,446 @@ namespace Automattic\WooCommerce\Admin\Features\Fulfillments {
         }
     }
 }
+namespace Automattic\WooCommerce\Admin\Features\Fulfillments\Importer {
+    /**
+     * Reads a fulfillments CSV for the import wizard and for the chunked import run.
+     *
+     * The first non-blank record is the header. Later reads return only real data rows.
+     * Blank records still advance the file position and keep their physical record numbers
+     * so error messages can point at the row in the file.
+     *
+     * Cells are decoded one at a time: valid UTF-8 is kept and anything else is read as
+     * Windows-1252, so a file that mixes both still comes out right. UTF-16 and CR-only
+     * files are rejected with a message asking the merchant to re-save the file. Every cell
+     * is trimmed, and a data row shorter than the header is padded with empty strings, so a
+     * consumer can index a row by header position without a guard.
+     *
+     * @internal
+     * @since 11.4.0
+     */
+    class FulfillmentsCsvImporter
+    {
+        /**
+         * Canonical column keys recognized by the importer.
+         */
+        public const COL_ORDER_NUMBER = 'order_number';
+        public const COL_TRACKING_NUMBER = 'tracking_number';
+        public const COL_PROVIDER = 'shipment_provider';
+        public const COL_TRACKING_URL = 'tracking_url';
+        public const COL_ITEMS = 'items';
+        /**
+         * Every canonical column key, in the order the wizard lists them.
+         *
+         * @return array<int, string>
+         */
+        public static function canonical_columns(): array
+        {
+        }
+        /**
+         * Absolute path to the CSV file.
+         *
+         * @var string
+         */
+        private string $file;
+        /**
+         * Options.
+         *
+         * @var array{notify_customer:bool,delimiter:string,enclosure:string,update_existing:bool}
+         */
+        private array $options;
+        /**
+         * Set when a cell that is not UTF-8 could not be converted from Windows-1252.
+         *
+         * Only happens when neither mbstring nor iconv is loaded. mbstring maps every
+         * Windows-1252 byte, so with it loaded the flag never trips.
+         *
+         * @var bool
+         */
+        private bool $conversion_failed = false;
+        /**
+         * Maximum number of data rows accepted per file.
+         *
+         * The cap bounds the time the prepare request spends counting rows and the
+         * size of the session transient. Larger files must be split and imported in parts.
+         */
+        public const MAX_IMPORT_ROWS = 5000;
+        /**
+         * Spellings accepted for a tab delimiter, since multipart and JSON clients
+         * cannot always send a raw tab character.
+         */
+        private const TAB_SPELLINGS = array('\t', '\\\\t', 'tab');
+        /**
+         * Bytes read at a time while checking the file for UTF-16 and CR-only line endings.
+         */
+        private const INSPECT_CHUNK_BYTES = 8192;
+        /**
+         * Constructor.
+         *
+         * @since 11.4.0
+         *
+         * @param string               $file    Absolute path to the CSV file.
+         * @param array<string, mixed> $options Importer options. Header parsing and row reading use delimiter and
+         *                                      enclosure; the other two are kept for the import run.
+         *                                      - notify_customer (bool): Whether to fire customer notifications. Default false.
+         *                                      - delimiter (string): Single-character CSV delimiter. Default ','.
+         *                                      - enclosure (string): Single-byte CSV enclosure. A line break, a non-ASCII byte,
+         *                                        the delimiter, or anything that is not one byte falls back to '"'.
+         *                                      - update_existing (bool): Update fulfillment when one with the same tracking number
+         *                                                                already exists on the order. Default true.
+         */
+        public function __construct(string $file, array $options = array())
+        {
+        }
+        /**
+         * Normalize a delimiter input to the single ASCII byte fgetcsv() needs.
+         *
+         * The spellings "\t", "\\t" and "tab" map to a tab character. Longer strings are
+         * clamped to their first byte. Empty, non-string, non-ASCII, line-break and
+         * double-quote inputs fall back to a comma.
+         *
+         * @since 11.4.0
+         *
+         * @param mixed $delimiter Raw delimiter input.
+         * @return string Delimiter string (defaults to ',').
+         */
+        public static function normalize_delimiter($delimiter): string
+        {
+        }
+        /**
+         * Normalize an enclosure to the single byte fgetcsv() can use.
+         *
+         * Empty, non-string, and multi-byte values fall back to a double quote. So do
+         * line breaks, bytes outside ASCII, and the delimiter itself: fgetcsv() would
+         * accept them and then split quoted fields in the wrong places.
+         *
+         * @since 11.4.0
+         *
+         * @param mixed  $enclosure Raw enclosure input.
+         * @param string $delimiter Delimiter already normalized to one byte.
+         * @return string Enclosure character.
+         */
+        public static function normalize_enclosure($enclosure, string $delimiter): string
+        {
+        }
+        /**
+         * Whether a delimiter input is one of the accepted spellings of a tab character.
+         *
+         * @since 11.4.0
+         *
+         * @param string $delimiter Raw delimiter input.
+         * @return bool
+         */
+        public static function is_tab_spelling(string $delimiter): bool
+        {
+        }
+        /**
+         * Parse the CSV header row and return metadata sufficient to drive the column-mapping UI.
+         *
+         * Streams the file, counting non-blank data rows and keeping the first as a sample.
+         * `sample` has at least as many entries as `headers`: a short row is padded with empty
+         * strings and a longer row keeps its extra cells. Header and data cells are trimmed.
+         * Blank records before the header and between data rows are skipped. Does not fail
+         * when required canonical columns cannot be auto-detected; the caller can present
+         * the mapping UI so the user resolves it manually.
+         *
+         * `total` is the exact number of non-blank data rows, except when the file has more
+         * than the cap. Counting stops once `MAX_IMPORT_ROWS + 1` data rows have been seen
+         * and one further data row proves the file is larger. `total` is then
+         * `MAX_IMPORT_ROWS + 1` and `total_capped` is true. That value is a sentinel, not
+         * an exact count. A file with exactly 5,001 data rows, including one that ends
+         * after blank records, has the same `total` and `total_capped` false. The unread
+         * tail of a larger file is not scanned. Callers reject either over-cap case with
+         * `total > MAX_IMPORT_ROWS`, and must not display `total` when `total_capped` is true.
+         *
+         * @since 11.4.0
+         *
+         * @param string $delimiter Delimiter override; falls back to the constructor delimiter when empty.
+         * @return array{
+         *     headers?: array<int, string>,
+         *     sample?: array<int, string>,
+         *     total?: int,
+         *     total_capped?: bool,
+         *     detected_mapping?: array<int, string>,
+         *     delimiter?: string,
+         *     error?: array{code:string, message:string}
+         * }
+         */
+        public function parse_headers(string $delimiter = ''): array
+        {
+        }
+        /**
+         * Read a window of real data rows.
+         *
+         * This is the reader the chunked import run should use. The first non-blank record
+         * is the header and is not returned in `rows`. `$offset` and `$limit` count only
+         * real data rows. Blank records, including ",,," and whitespace-only rows, are not
+         * returned and do not count, but `byte_offset` still moves past them to the next
+         * data row (or to the end of the file). Each returned row's `row_number` is its
+         * 1-based physical record number, counting the header and blank records. Each row's
+         * `cells` has at least `count( headers )` entries: a short row is padded with empty
+         * strings so `$cells[ $index ]` is always a string for a mapped column, and a longer
+         * row keeps its extra cells. Every cell is trimmed.
+         *
+         * Pass a previous result's `byte_offset` and `next_record_number` to resume without
+         * reading the skipped rows again. `byte_offset` 0 always starts at the beginning.
+         * A non-zero `byte_offset` must be a position this method returned. `offset` still
+         * skips that many further data rows after the seek.
+         *
+         * @since 11.4.0
+         *
+         * @param int                  $offset  Real data rows to skip after the header or the seek point.
+         * @param int                  $limit   Maximum number of real data rows to return.
+         * @param array<string, mixed> $options {
+         *     Optional read state.
+         *
+         *     @type int    $byte_offset    File position from a previous result. 0 starts from the beginning.
+         *     @type int    $record_number  Physical record number to assign at `$byte_offset`. Required when resuming;
+         *                                  pass the previous `next_record_number`. Ignored when `$byte_offset` is 0.
+         *     @type string $delimiter      Delimiter override. Empty uses the constructor delimiter.
+         * }
+         * @return array{
+         *     headers?: array<int, string>,
+         *     header_row_number?: int,
+         *     rows?: array<int, array{row_number:int, cells:array<int, string>}>,
+         *     byte_offset?: int,
+         *     next_record_number?: int,
+         *     consumed?: int,
+         *     skipped?: int,
+         *     eof?: bool,
+         *     delimiter?: string,
+         *     error?: array{code:string, message:string}
+         * }
+         */
+        public function read_data_rows(int $offset, int $limit, array $options = array()): array
+        {
+        }
+        /**
+         * Read one window of data rows from a handle already past its BOM.
+         *
+         * @param resource             $handle      Open handle.
+         * @param string               $delimiter   Delimiter passed to fgetcsv().
+         * @param int                  $offset      Real data rows to skip.
+         * @param int                  $limit       Maximum real data rows to return.
+         * @param int                  $byte_offset Resume position, or 0 to start after the header.
+         * @param array<string, mixed> $options     Resume options. Uses record_number when $byte_offset is set.
+         * @return array<string, mixed>
+         */
+        private function read_data_window($handle, string $delimiter, int $offset, int $limit, int $byte_offset, array $options): array
+        {
+        }
+        /**
+         * Build an error result.
+         *
+         * @param string $code    Machine-readable error code.
+         * @param string $message Message safe to show to the merchant.
+         * @return array{error: array{code:string, message:string}}
+         */
+        private function error(string $code, string $message): array
+        {
+        }
+        /**
+         * Open the CSV and reject a UTF-16 or CR-only file.
+         *
+         * The handle is left at byte 0. The caller strips a BOM.
+         *
+         * @param string $delimiter_override Delimiter override. Empty uses the constructor delimiter.
+         * @return array{handle: resource, delimiter: string}|array{error: array{code:string, message:string}}
+         */
+        private function open_csv(string $delimiter_override): array
+        {
+        }
+        /**
+         * Whether the file is UTF-16, judged from its first bytes.
+         *
+         * A UTF-16 BOM, or a NUL byte anywhere in the first chunk, is enough: a UTF-8
+         * CSV never contains NUL, while UTF-16 text has one after every ASCII character.
+         *
+         * @param resource $handle Open file handle.
+         * @return bool
+         */
+        private function is_utf16($handle): bool
+        {
+        }
+        /**
+         * Whether the file uses CR line endings and no LF.
+         *
+         * Stops at the first LF, so a normal CSV is not read to the end.
+         *
+         * @param resource $handle Open file handle.
+         * @return bool
+         */
+        private function is_cr_only($handle): bool
+        {
+        }
+        /**
+         * Read the header and count data rows, stopping once the cap is decided.
+         *
+         * The count is incremented before the cap check. After MAX_IMPORT_ROWS + 1
+         * data rows, one further data row sets total_capped and the read stops.
+         * Exactly that many data rows, or that many followed only by blanks, leaves
+         * total_capped false.
+         *
+         * @param resource $handle    Open handle positioned after a BOM strip.
+         * @param string   $delimiter Delimiter passed to fgetcsv().
+         * @return array{error: array{code:string, message:string}}|array{headers: array<int, string>, sample: array<int, string>, total: int, total_capped: bool}
+         */
+        private function read_header_summary($handle, string $delimiter): array
+        {
+        }
+        /**
+         * Error for text that is not UTF-8 and cannot be converted.
+         *
+         * @return array{error: array{code:string, message:string}}
+         */
+        private function unsupported_encoding_error(): array
+        {
+        }
+        /**
+         * Yield each physical CSV record, with blank rows flagged and cells decoded.
+         *
+         * @param resource $handle             Open file handle positioned at the first record to read.
+         * @param string   $delimiter          Delimiter passed to fgetcsv().
+         * @param int      $next_record_number Physical record number to assign to the first record read.
+         * @return \Generator<int, array{row_number:int, cells:array<int, string>, blank:bool, start:int}>
+         */
+        private function read_records($handle, string $delimiter, int $next_record_number): \Generator
+        {
+        }
+        /**
+         * Return the next non-blank record, moving the reader past any blanks in between.
+         *
+         * @param \Generator $records         Record generator from read_records().
+         * @param int|null   $last_row_number Set to the physical number of the last record pulled, including blanks.
+         * @return array{row_number:int, cells:array<int, string>, blank:bool, start:int}|null
+         */
+        private function next_data_record(\Generator $records, &$last_row_number = null): ?array
+        {
+        }
+        /**
+         * Turn one fgetcsv() record into trimmed UTF-8 strings.
+         *
+         * Leading and trailing ASCII whitespace is removed from every cell, so "1042, 1Z999, ups"
+         * yields the same values as "1042,1Z999,ups" and a tracking number or carrier slug
+         * never carries a stray space into a URL or a lookup.
+         *
+         * Each cell is judged on its own: valid UTF-8 is kept, anything else is read as
+         * Windows-1252. A Windows-1252 cell whose high bytes happen to form valid UTF-8,
+         * such as a literal "Ã©", is kept as UTF-8; that is rarer than a file that mixes
+         * both encodings.
+         *
+         * @param array<int, string|null> $record Raw record.
+         * @return array<int, string>
+         */
+        private function normalize_cells(array $record): array
+        {
+        }
+        /**
+         * Pad a data row with empty strings up to the header width.
+         *
+         * A line with fewer fields than the header comes back from fgetcsv() as a shorter
+         * record, which would leave a mapped index undefined. Extra cells on a longer row are kept.
+         *
+         * @param array<int, string> $cells Decoded row.
+         * @param int                $width Number of header cells.
+         * @return array<int, string>
+         */
+        private function pad_row(array $cells, int $width): array
+        {
+        }
+        /**
+         * Whether a string is well-formed UTF-8.
+         *
+         * Both checks reject overlong sequences, surrogate halves and stray high bytes.
+         *
+         * @param string $value Bytes to check.
+         * @return bool
+         */
+        private static function is_utf8(string $value): bool
+        {
+        }
+        /**
+         * Convert one Windows-1252 cell to UTF-8.
+         *
+         * ASCII bytes are unchanged. mbstring is used when it is available, otherwise
+         * iconv. Null means neither converter could produce UTF-8.
+         *
+         * @param string $value Cell text in Windows-1252.
+         * @return string|null
+         */
+        private function convert_windows_1252(string $value): ?string
+        {
+        }
+        /**
+         * Skip a leading UTF-8 BOM, rewinding if not present.
+         *
+         * @param resource $handle Open file handle positioned at byte 0.
+         */
+        private function strip_bom($handle): void
+        {
+        }
+        /**
+         * Invert a column-index-keyed mapping into a canonical-keyed header map.
+         *
+         * @since 11.4.0
+         *
+         * @param array<int, string> $mapping CSV column index => canonical column key. Unmapped slots may be "".
+         * @return array<string, int> Canonical column key => CSV column index. First wins on duplicates.
+         */
+        public static function mapping_to_header_map(array $mapping): array
+        {
+        }
+        /**
+         * Map normalized header values to column indexes.
+         *
+         * @param array<int, string|null> $header Raw header row.
+         * @return array<string, int> Map of canonical key => column index.
+         */
+        private function build_header_map(array $header): array
+        {
+        }
+        /**
+         * Determine which required columns are missing.
+         *
+         * @since 11.4.0
+         *
+         * @param array<string, int> $header_map Header map.
+         * @return array<int, string> Human-friendly names of missing columns.
+         */
+        public static function find_missing_required_columns(array $header_map): array
+        {
+        }
+        /**
+         * Normalize a header cell to a lowercase snake-case string for fuzzy matching.
+         *
+         * @param string $name Raw header.
+         * @return string
+         */
+        private function normalize_header(string $name): string
+        {
+        }
+        /**
+         * Aliases recognized for each canonical column.
+         *
+         * @return array<string, array<int, string>>
+         */
+        private function get_column_aliases(): array
+        {
+        }
+        /**
+         * Whether every cell in a decoded row is empty.
+         *
+         * Cells arrive trimmed from normalize_cells(), so a blank line, a row of empty
+         * fields such as ",,,", and a whitespace-only row are all blank. A cell holding
+         * "0" is not.
+         *
+         * @param array<int, string> $row Decoded row.
+         * @return bool
+         */
+        private function is_blank_row(array $row): bool
+        {
+        }
+    }
+}
 namespace Automattic\WooCommerce\Internal {
     /**
      * Interface RegisterHooksInterface
@@ -90221,6 +93405,690 @@ namespace Automattic\WooCommerce\Internal {
          * @return array
          */
         protected function get_base_schema(): array
+        {
+        }
+    }
+}
+namespace Automattic\WooCommerce\Admin\Features\Fulfillments\Importer {
+    /**
+     * REST controller backing the Fulfillments CSV importer.
+     *
+     * Exposes `POST /wc/v3/fulfillments/import/prepare`, which uploads the CSV, parses the
+     * headers and opens an ImportSession for the wizard's column-mapping step.
+     *
+     * @internal
+     * @since 11.4.0
+     */
+    class FulfillmentsImporterRestController extends \Automattic\WooCommerce\Internal\RestApiControllerBase
+    {
+        /**
+         * REST API base.
+         *
+         * @var string
+         */
+        protected string $rest_base = '/fulfillments/import';
+        /**
+         * Upload helper that stages the CSV under the wc-imports directory.
+         *
+         * @var \Automattic\WooCommerce\Internal\Admin\ImportExport\CSVUploadHelper
+         */
+        private \Automattic\WooCommerce\Internal\Admin\ImportExport\CSVUploadHelper $csv_upload_helper;
+        /**
+         * Receive the upload helper from the container.
+         *
+         * @internal
+         * @since 11.4.0
+         *
+         * @param \Automattic\WooCommerce\Internal\Admin\ImportExport\CSVUploadHelper $csv_upload_helper Upload helper.
+         */
+        final public function init(\Automattic\WooCommerce\Internal\Admin\ImportExport\CSVUploadHelper $csv_upload_helper): void
+        {
+        }
+        /**
+         * Get the WooCommerce REST API namespace key for this controller.
+         *
+         * @since 11.4.0
+         *
+         * @return string
+         */
+        protected function get_rest_api_namespace(): string
+        {
+        }
+        /**
+         * Register the routes for the importer.
+         *
+         * @since 11.4.0
+         */
+        public function register_routes(): void
+        {
+        }
+        /**
+         * Get the response schema for the prepare endpoint.
+         *
+         * @return array
+         */
+        private function get_schema_for_prepare(): array
+        {
+        }
+        /**
+         * Permission check for the import endpoint.
+         *
+         * @since 11.4.0
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         * @param \WP_REST_Request $request The request for which the permission is checked.
+         * @return bool|\WP_Error True when allowed; WP_Error otherwise.
+         */
+        protected function check_permission_for_fulfillments_import(\WP_REST_Request $request)
+        {
+        }
+        /**
+         * Validate the delimiter argument: one ASCII byte, a tab spelling, or empty for the default.
+         *
+         * The check mirrors FulfillmentsCsvImporter::normalize_delimiter(): a value the
+         * normalizer would replace (a quote, a line break, a non-ASCII byte, more than one
+         * byte) is rejected here instead of being read as a comma without telling the caller.
+         *
+         * @since 11.4.0
+         *
+         * @param mixed $value Raw request value.
+         * @return true|\WP_Error
+         */
+        protected function validate_delimiter($value)
+        {
+        }
+        /**
+         * Prepare step: validate and stage the upload, parse the headers, open a session.
+         *
+         * The prior session of the user is kept until the new upload is stored and parsed, so
+         * a rejected upload (400 or 413) leaves it intact. ImportSession::create() decides which
+         * session is replaced, so two overlapping prepares by the same user each delete the
+         * staged file of the session they retired. A 500 from a session that could not be
+         * stored comes after that point, so the prior session is gone on that path too.
+         *
+         * @since 11.4.0
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         * @param \WP_REST_Request $request The incoming multipart request.
+         * @return array|\WP_Error
+         */
+        protected function handle_prepare(\WP_REST_Request $request)
+        {
+        }
+        /**
+         * Validate the multipart file, hand it to CSVUploadHelper, and return the staged file details.
+         *
+         * @since 11.4.0
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         * @param \WP_REST_Request $request Incoming request carrying the multipart upload.
+         * @return array{file:string, id:int}|\WP_Error Staged absolute path and the attachment post ID created for it.
+         */
+        protected function stage_uploaded_csv(\WP_REST_Request $request)
+        {
+        }
+        /**
+         * Check an uploaded file against the site's upload limit and PHP's upload result.
+         *
+         * Nothing is stored yet, so a rejection here leaves nothing to clean up.
+         *
+         * @param array $file Multipart file entry, in the $_FILES format.
+         * @return \WP_Error|null The error to return, or null when the file can be stored.
+         */
+        private function check_uploaded_file(array $file): ?\WP_Error
+        {
+        }
+        /**
+         * Store a checked file under wc-imports through CSVUploadHelper.
+         *
+         * Every failure removes whatever this call stored. CSVUploadHelper can throw after the
+         * file and its attachment exist (when wc_is_file_valid_csv() rejects the stored file), and
+         * its exception does not say what it stored, so the stored path and attachment are
+         * recorded from the upload hooks while the helper runs.
+         *
+         * @param array $file Multipart file entry, in the $_FILES format.
+         * @return array{file:string, id:int}|\WP_Error Staged absolute path and the attachment post ID created for it.
+         */
+        private function store_uploaded_file(array $file)
+        {
+        }
+        /**
+         * Build the 400 error for a request without a file.
+         *
+         * @return \WP_Error
+         */
+        private function no_file_error(): \WP_Error
+        {
+        }
+        /**
+         * Build the 400 error for a file that could not be uploaded or staged.
+         *
+         * The message is fixed because the underlying reason can carry server paths; the reason is logged instead.
+         *
+         * @return \WP_Error
+         */
+        private function upload_failed_error(): \WP_Error
+        {
+        }
+        /**
+         * Build the 413 error for an upload above the size limit.
+         *
+         * @param int $upload_limit Effective limit in bytes.
+         * @return \WP_Error
+         */
+        private function file_too_large_error(int $upload_limit): \WP_Error
+        {
+        }
+        /**
+         * Remove a file this request just staged, including its attachment post.
+         *
+         * Only for a path the upload handler stored in this request, whether returned by
+         * stage_uploaded_csv() or recorded by store_uploaded_file() before a throw: it is wherever
+         * the upload handler wrote it, so no containment check applies and a misplaced file is
+         * still removed. A path read back from a session goes through
+         * ImportSession::delete_staged_file() instead.
+         *
+         * @param string $file          Staged absolute path; may be empty when staging never completed.
+         * @param int    $attachment_id Attachment post created by the upload handler; 0 when none.
+         */
+        private function discard_failed_upload(string $file, int $attachment_id): void
+        {
+        }
+        /**
+         * Shape the detected mapping so it always serializes as a JSON object.
+         *
+         * PHP canonicalizes numeric string keys back to int, so a mapping over contiguous
+         * columns starting at 0 would otherwise encode as a JSON array and break the object
+         * shape declared in the response schema.
+         *
+         * @param array<int, string> $mapping CSV column index => canonical key.
+         * @return \stdClass Column index => canonical key.
+         */
+        private function mapping_for_response(array $mapping): \stdClass
+        {
+        }
+    }
+    /**
+     * Per-user import session stored in a transient.
+     *
+     * The prepare endpoint creates it with the staged file path, attachment ID, delimiter,
+     * headers and row total, and schedules the cleanup of the staged file. The progress
+     * fields (processed, byte_offset, mapping, counts, seen_tracking_pairs) are stored here
+     * for the import run that lands next. One session is active per user at a time.
+     *
+     * @internal
+     * @since 11.4.0
+     */
+    final class ImportSession
+    {
+        /**
+         * Transient TTL for an in-flight import session.
+         */
+        private const TTL = HOUR_IN_SECONDS;
+        /**
+         * Action Scheduler hook fired to clean up an abandoned staged CSV file.
+         */
+        public const CLEANUP_HOOK = 'woocommerce_fulfillments_import_session_cleanup';
+        /**
+         * Grace period (in seconds) added to TTL before the cleanup action fires.
+         */
+        private const CLEANUP_GRACE = 5 * MINUTE_IN_SECONDS;
+        /**
+         * Prefix for session payload transients.
+         */
+        private const PREFIX = 'wc_fulfillment_import_';
+        /**
+         * Prefix for the per-user active-token pointer transient.
+         */
+        private const INDEX_PREFIX = 'wc_fulfillment_import_active_';
+        /**
+         * Owning user ID.
+         *
+         * @var int
+         */
+        private int $user_id;
+        /**
+         * Session token (also embedded in the transient key).
+         *
+         * @var string
+         */
+        private string $token;
+        /**
+         * Stored payload.
+         *
+         * @var array<string, mixed>
+         */
+        private array $data;
+        /**
+         * Whether the last write of the payload transient succeeded.
+         *
+         * @var bool
+         */
+        private bool $persisted = true;
+        /**
+         * Session this one replaced when it was created, if any.
+         *
+         * @var self|null
+         */
+        private ?self $replaced = null;
+        /**
+         * Constructor.
+         *
+         * @param int                  $user_id User who owns the session.
+         * @param string               $token   Opaque session token.
+         * @param array<string, mixed> $data    Stored payload (see ::create()).
+         */
+        private function __construct(int $user_id, string $token, array $data)
+        {
+        }
+        /**
+         * Create a fresh import session for a user, replacing any existing one.
+         *
+         * The session active at this moment is retired here (transient and cleanup action
+         * dropped) and exposed through replaced(), so the caller deletes the staged file and
+         * attachment of exactly that session. When the new session cannot be stored, or its
+         * cleanup cannot be scheduled, its record and index pointer are removed again and
+         * persisted() reports false; the caller then removes the new staged file as well.
+         *
+         * @since 11.4.0
+         *
+         * @param int                $user_id       User ID.
+         * @param string             $file          Absolute path to the staged CSV file.
+         * @param string             $delimiter     Effective delimiter (resolved by parse_headers()).
+         * @param array<int, string> $headers       Header row.
+         * @param int                $total         Number of non-blank data rows after the header.
+         * @param bool               $notify        Whether to fire customer notifications during the import run.
+         * @param bool               $update        Whether to update existing fulfillments on tracking-number match.
+         * @param int                $attachment_id Attachment post created for the staged CSV by the upload handler.
+         * @return self
+         */
+        public static function create(int $user_id, string $file, string $delimiter, array $headers, int $total, bool $notify, bool $update, int $attachment_id = 0): self
+        {
+        }
+        /**
+         * Whether the session is stored and its cleanup is scheduled.
+         *
+         * @since 11.4.0
+         *
+         * @return bool
+         */
+        public function persisted(): bool
+        {
+        }
+        /**
+         * Session that was active for the user when this one was created.
+         *
+         * Its record and cleanup action are already gone; its staged file and attachment are
+         * left for the caller to delete.
+         *
+         * @since 11.4.0
+         *
+         * @return self|null Null when the user had no active session.
+         */
+        public function replaced(): ?self
+        {
+        }
+        /**
+         * Schedule the Action Scheduler action that removes the staged file if the session is
+         * abandoned (transient expires without the wizard ever completing the import).
+         *
+         * @param int    $user_id       User ID.
+         * @param string $token         Session token.
+         * @param string $file          Absolute path to the staged CSV.
+         * @param int    $attachment_id Attachment post created for the staged CSV.
+         * @param int    $ttl           Seconds the session transient can still live; the action
+         *                              fires after that plus the grace period.
+         * @return bool Whether the action is scheduled. True for an empty path, which has nothing to clean up.
+         */
+        private static function schedule_cleanup(int $user_id, string $token, string $file, int $attachment_id, int $ttl): bool
+        {
+        }
+        /**
+         * Hook callback for the cleanup action.
+         *
+         * The arguments arrive from a persisted Action Scheduler payload and from anything else
+         * that fires the hook, so they are coerced before reaching the typed method below.
+         *
+         * @see ImportSession::schedule_cleanup() for the hook docblock.
+         *
+         * @since 11.4.0
+         *
+         * @param mixed $user_id       User the session belongs to.
+         * @param mixed $token         Session token.
+         * @param mixed $file          Absolute path to the staged CSV.
+         * @param mixed $attachment_id Attachment post created for the staged CSV.
+         */
+        public static function handle_cleanup_hook($user_id = 0, $token = '', $file = '', $attachment_id = 0): void
+        {
+        }
+        /**
+         * Delete the staged CSV of a session that was never finished.
+         *
+         * Only deletes the file when the matching session transient has expired. While the
+         * session is still live (persist() slides its TTL), the cleanup is scheduled again for
+         * the remaining TTL plus the grace period.
+         *
+         * @since 11.4.0
+         *
+         * @param int    $user_id       User the session belongs to.
+         * @param string $token         Session token.
+         * @param string $file          Absolute path to the staged CSV.
+         * @param int    $attachment_id Attachment post created for the staged CSV.
+         */
+        public static function cleanup_abandoned_file(int $user_id, string $token, string $file, int $attachment_id = 0): void
+        {
+        }
+        /**
+         * Delete a staged CSV and the attachment post created for it.
+         *
+         * This is the one place a staged file read back from stored state (a session payload or
+         * an Action Scheduler argument) is deleted, so the containment rule lives here: the path
+         * must resolve inside the wc-imports directory, and the check runs for a missing file too
+         * because the attachment delete does not need the file. An attachment is only deleted
+         * while it still points at that path, so a tampered ID cannot remove unrelated media.
+         *
+         * @since 11.4.0
+         *
+         * @param string $file          Absolute path to the staged CSV.
+         * @param int    $attachment_id Attachment post created for the staged CSV; 0 when none.
+         * @return bool False when the path was refused, true otherwise.
+         */
+        public static function delete_staged_file(string $file, int $attachment_id = 0): bool
+        {
+        }
+        /**
+         * Seconds left before a live session transient expires.
+         *
+         * The timeout option only exists without a persistent object cache; otherwise the
+         * full TTL is assumed, which is the latest the transient can expire.
+         *
+         * @param string $payload_key Session payload transient key.
+         * @return int
+         */
+        private static function remaining_ttl(string $payload_key): int
+        {
+        }
+        /**
+         * Whether a path resolves inside the wc-imports directory CSVUploadHelper stages files in.
+         *
+         * The uploads directory itself holds media the cleanup must never touch, so the check
+         * is against the import subdirectory only. A path whose file is already gone is
+         * resolved through its directory, so the cleanup can still refuse it before deleting
+         * an attachment that claims the same path. Both paths are canonicalized the same way,
+         * so an uploads directory served by a stream wrapper (S3-backed sites) is checked too.
+         *
+         * @since 11.4.0
+         *
+         * @param string $path Absolute path to check.
+         * @return bool
+         */
+        public static function is_staged_path(string $path): bool
+        {
+        }
+        /**
+         * Canonical form of a path for the staged-path check.
+         *
+         * A local path goes through realpath(), so a symlink or a dot segment cannot make a path
+         * outside wc-imports look like one inside it; a missing file is resolved through its
+         * directory. realpath() returns false for a stream wrapper path (an uploads directory on
+         * S3 reads "s3://bucket/uploads"), so that path is only normalized, and refused when it
+         * contains a dot or empty segment because nothing resolves one for a stream. The
+         * normalization is done here rather than by wp_normalize_path(), which caches its result
+         * by the raw string and collapses the "://" of a scheme whose wrapper was not registered
+         * at the time.
+         *
+         * @param string $path Absolute path or stream wrapper URL.
+         * @return string|null Path with forward slashes, or null when it cannot be resolved.
+         */
+        private static function canonical_path(string $path): ?string
+        {
+        }
+        /**
+         * Load whichever session is currently active for a user, if any.
+         *
+         * @since 11.4.0
+         *
+         * @param int $user_id User ID.
+         * @return self|null
+         */
+        public static function active_for_user(int $user_id): ?self
+        {
+        }
+        /**
+         * Load an existing session belonging to a user.
+         *
+         * @since 11.4.0
+         *
+         * @param int    $user_id User ID.
+         * @param string $token   Token previously returned by ::create()->token().
+         * @return self|null Null when the token is missing, expired, or owned by a different user.
+         */
+        public static function load(int $user_id, string $token): ?self
+        {
+        }
+        /**
+         * Delete the session, its index pointer and its pending cleanup action.
+         *
+         * The staged file is left in place; the caller decides whether it is still needed.
+         *
+         * @since 11.4.0
+         */
+        public function delete(): void
+        {
+        }
+        /**
+         * Session token.
+         *
+         * @since 11.4.0
+         *
+         * @return string
+         */
+        public function token(): string
+        {
+        }
+        /**
+         * Absolute path to the staged CSV file.
+         *
+         * @since 11.4.0
+         *
+         * @return string
+         */
+        public function file(): string
+        {
+        }
+        /**
+         * Attachment post created for the staged CSV by the upload handler.
+         *
+         * @since 11.4.0
+         *
+         * @return int Attachment ID; 0 when the file was staged without one.
+         */
+        public function attachment_id(): int
+        {
+        }
+        /**
+         * Size of the staged CSV when the session was created, in bytes.
+         *
+         * @since 11.4.0
+         *
+         * @return int
+         */
+        public function file_size(): int
+        {
+        }
+        /**
+         * Modification time of the staged CSV when the session was created.
+         *
+         * @since 11.4.0
+         *
+         * @return int Unix timestamp; 0 when unknown.
+         */
+        public function file_mtime(): int
+        {
+        }
+        /**
+         * Hash of the first bytes of the staged CSV when the session was created.
+         *
+         * @since 11.4.0
+         *
+         * @return string Hash string; empty when the file could not be read.
+         */
+        public function file_head_hash(): string
+        {
+        }
+        /**
+         * Hash the first 4 KB of a file, closing the size and mtime blind spot in
+         * the staged-file integrity check.
+         *
+         * @since 11.4.0
+         *
+         * @param string $file Absolute file path.
+         * @return string Hash string; empty when the file could not be read.
+         */
+        public static function hash_file_head(string $file): string
+        {
+        }
+        /**
+         * Effective CSV delimiter for this session.
+         *
+         * @since 11.4.0
+         *
+         * @return string
+         */
+        public function delimiter(): string
+        {
+        }
+        /**
+         * Header row as parsed at prepare time.
+         *
+         * @since 11.4.0
+         *
+         * @return array<int, string>
+         */
+        public function headers(): array
+        {
+        }
+        /**
+         * Number of non-blank data rows after the header, as counted at prepare time.
+         *
+         * @since 11.4.0
+         *
+         * @return int
+         */
+        public function total(): int
+        {
+        }
+        /**
+         * Cumulative processed-row count.
+         *
+         * @since 11.4.0
+         *
+         * @return int
+         */
+        public function processed(): int
+        {
+        }
+        /**
+         * Whether customer notifications should fire during the import run.
+         *
+         * @since 11.4.0
+         *
+         * @return bool
+         */
+        public function notify_customer(): bool
+        {
+        }
+        /**
+         * Whether existing fulfillments should be updated on tracking-number match.
+         *
+         * @since 11.4.0
+         *
+         * @return bool
+         */
+        public function update_existing(): bool
+        {
+        }
+        /**
+         * Column mapping stored by the import run, or null until it stores one.
+         *
+         * @since 11.4.0
+         *
+         * @return array<int, string>|null CSV column index => canonical column key.
+         */
+        public function frozen_mapping(): ?array
+        {
+        }
+        /**
+         * Byte offset in the CSV reached by the import run.
+         *
+         * @since 11.4.0
+         *
+         * @return int
+         */
+        public function byte_offset(): int
+        {
+        }
+        /**
+         * Cumulative result counts recorded by the import run.
+         *
+         * @since 11.4.0
+         *
+         * @return array{created:int, updated:int, skipped:int, failed:int, notified:int}
+         */
+        public function counts(): array
+        {
+        }
+        /**
+         * The stored counts plus an empty rows list, in the shape the import run reports.
+         *
+         * Per-row results are not persisted, so rows is always empty here.
+         *
+         * @since 11.4.0
+         *
+         * @return array<string, mixed>
+         */
+        public function summary(): array
+        {
+        }
+        /**
+         * Tracking-number pairs already seen by the import run, used for deduplication.
+         *
+         * @since 11.4.0
+         *
+         * @return array<string, true>
+         */
+        public function seen_tracking_pairs(): array
+        {
+        }
+        /**
+         * Owning user ID.
+         *
+         * @since 11.4.0
+         *
+         * @return int
+         */
+        public function user_id(): int
+        {
+        }
+        /**
+         * Persist the current payload back to its transient.
+         *
+         * The payload and the index pointer are both rewritten on every call, so their TTLs
+         * slide together. set_transient() returns false when the stored value is unchanged
+         * even though it still extends the timeout, so a false result is confirmed by reading
+         * the transient back before it is treated as a lost write.
+         *
+         * @return bool Whether the payload is stored.
+         */
+        private function persist(): bool
+        {
+        }
+        /**
+         * Generate an opaque session token.
+         *
+         * @return string
+         */
+        private static function generate_token(): string
         {
         }
     }
@@ -105712,7 +109580,7 @@ namespace Automattic\WooCommerce\Internal\Admin\Settings {
          *
          * @param string   $method Method name reported by the notice.
          * @param string[] $field_ids Affected field ids.
-         * @param string   $message Translatable sprintf message.
+         * @param string   $message English sprintf message with one %s placeholder for the field ids.
          * @param string   $version Version when the notice was introduced.
          */
         private static function emit_conversion_notice(string $method, array $field_ids, string $message, string $version): void
@@ -107330,13 +111198,27 @@ namespace Automattic\WooCommerce\Blocks {
         {
         }
         /**
-         * Renders the `core/template-part` block on the server.
+         * Short-circuits rendering of `core/template-part` blocks that belong to WooCommerce (header, footer, navigation etc. are skipped).
          *
-         * This is done because the core handling for template parts only supports templates from the current theme, not
-         * from a plugin.
+         * @since 11.4.0
+         * @internal
+         *
+         * @param string|null    $pre_render   The pre-rendered content, or null to let the block render normally.
+         * @param array          $parsed_block The block being rendered.
+         * @param \WP_Block|null $parent_block The parent block, if any.
+         * @return string|null
+         */
+        public function pre_render_woocommerce_template_part($pre_render, $parsed_block, $parent_block = null)
+        {
+        }
+        /**
+         * Renders the `core/template-part` block on the server.
+         * Introduced because the core handling for template parts only supports templates from the current theme, not from a plugin.
+         *
+         * @deprecated 11.4.0
          *
          * @param array $attributes The block attributes.
-         * @return string The render.
+         * @return string
          */
         public function render_woocommerce_template_part($attributes)
         {
@@ -107345,8 +111227,12 @@ namespace Automattic\WooCommerce\Blocks {
          * By default, the Template Part Block only supports template parts that are in the current theme directory.
          * This render_callback wrapper allows us to add support for plugin-housed template parts.
          *
+         * @deprecated 11.4.0
+         *
          * @param array $settings Array of determined settings for registering a block type.
          * @param array $metadata     Metadata provided for registering a block type.
+         *
+         * @return array
          */
         public function add_plugin_templates_parts_support($settings, $metadata)
         {
@@ -107397,7 +111283,9 @@ namespace Automattic\WooCommerce\Blocks {
         {
         }
         /**
-         * Run hooks on block templates.
+         * Run hooks on block templates. Previous was addressing https://github.com/WordPress/gutenberg/issues/71139 on WordPress 6.8 and lower.
+         *
+         * @deprecated 11.4.0
          *
          * @param array $templates The block templates.
          * @return array The block templates.
@@ -107478,6 +111366,40 @@ namespace Automattic\WooCommerce\Blocks {
          */
         private $templates = array();
         /**
+         * Authoritative map for registered template name ('woocommerce//slug') to its HTML file path.
+         *
+         * @var array<string,string>
+         */
+        private $template_paths = array();
+        /**
+         * Shared hook compatibility for product archives.
+         *
+         * @var \Automattic\WooCommerce\Blocks\Templates\ArchiveProductTemplatesCompatibility|null
+         */
+        private $archive_compatibility;
+        /**
+         * Shared hook compatibility for single products.
+         *
+         * @var \Automattic\WooCommerce\Blocks\Templates\SingleProductTemplateCompatibility|null
+         */
+        private $single_product_compatibility;
+        /**
+         * Initialize the shared product archive compatibility layer.
+         *
+         * @internal
+         */
+        public function init_archive_compatibility(): void
+        {
+        }
+        /**
+         * Initialize the shared single product compatibility layer.
+         *
+         * @internal
+         */
+        public function init_single_product_compatibility(): void
+        {
+        }
+        /**
          * Initialization method.
          */
         public function init()
@@ -107490,6 +111412,34 @@ namespace Automattic\WooCommerce\Blocks {
          * @return array The supported template part areas including the Add to Cart + Options one.
          */
         public function register_add_to_cart_with_options_template_part_area($default_area_definitions)
+        {
+        }
+        /**
+         * Lazily load registered WooCommerce template file contents into the registry.
+         *
+         * @since 11.4.0
+         * @internal
+         *
+         * @param mixed  $result        Pass-through (null to let WP continue).
+         * @param array  $query         Query arguments.
+         * @param string $template_type Template type.
+         * @return mixed Unmodified $result.
+         */
+        public function lazy_load_requested_templates_content($result, $query, $template_type)
+        {
+        }
+        /**
+         * Covers the singular resolution path (get_block_file_template) which bypasses get_block_templates() entirely.
+         *
+         * @since 11.4.0
+         * @internal
+         *
+         * @param mixed  $result        Pass-through (null to let WP continue).
+         * @param string $id            Template identifier (e.g. 'theme_name//slug').
+         * @param string $template_type Template type.
+         * @return mixed Unmodified $result.
+         */
+        public function lazy_load_single_template_content($result, $id, $template_type)
         {
         }
         /**
@@ -109148,6 +113098,16 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
          */
         protected $block_name = 'all-reviews';
         /**
+         * Get the frontend styles, including shared component styles.
+         *
+         * @since 11.4.0
+         *
+         * @return string[]
+         */
+        protected function get_block_type_style()
+        {
+        }
+        /**
          * Get the frontend script handle for this block type.
          *
          * @see $this->register_block_type()
@@ -109936,14 +113896,16 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
         /**
          * Initialize this block type.
          *
-         * - Hook into WP lifecycle.
-         * - Register the block with WordPress.
+         * @return void
          */
         protected function initialize()
         {
         }
         /**
          * Register style variations for the block.
+         *
+         * @internal
+         * @deprecated 11.4.0 Style variations are now declared in block.json.
          */
         public function register_style_variations()
         {
@@ -110257,6 +114219,9 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
     }
     /**
      * CheckoutTermsBlock class.
+     *
+     * Terms and conditions are now settings on the Checkout's Actions block, so this block is hidden from the inserter. Existing checkouts
+     * keep this block, and merchants can switch from it in the editor.
      */
     class CheckoutTermsBlock extends \Automattic\WooCommerce\Blocks\BlockTypes\AbstractInnerBlock
     {
@@ -110887,7 +114852,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
         }
     }
     /**
-     * Dropdown block (native select).
+     * Dropdown block for single or multiple selection.
      */
     final class Dropdown extends \Automattic\WooCommerce\Blocks\BlockTypes\AbstractBlock
     {
@@ -110916,6 +114881,36 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
          * @return string Rendered block type output.
          */
         protected function render($attributes, $content, $block)
+        {
+        }
+        /**
+         * Render a native single-selection dropdown.
+         *
+         * @param array     $selectable_items Selectable items context.
+         * @param \WP_Block $block            Block instance.
+         * @param array     $field_props      Field classes and styles.
+         * @return string
+         */
+        private function render_single(array $selectable_items, \WP_Block $block, array $field_props): string
+        {
+        }
+        /**
+         * Summarize the first two selected labels and the remaining count.
+         *
+         * @param array $items Selectable items.
+         * @return string
+         */
+        private function get_selection_summary(array $items): string
+        {
+        }
+        /**
+         * Render a checkbox dropdown without changing the parent's selection behavior.
+         *
+         * @param array $selectable_items Selectable items context.
+         * @param array $field_props Field classes and styles.
+         * @return string
+         */
+        private function render_multiple(array $selectable_items, array $field_props): string
         {
         }
     }
@@ -111898,7 +115893,8 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
         /**
          * Return the main instance of WC_Cart class.
          *
-         * @return \WC_Cart CartController class instance.
+         * @deprecated 11.4.0 Use WC()->cart instead.
+         * @return \WC_Cart|null
          */
         protected function get_cart_instance()
         {
@@ -112273,6 +116269,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation {
      */
     class AdditionalFields extends \Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation\AbstractOrderConfirmationBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -112297,6 +116294,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation {
      */
     class AdditionalFieldsWrapper extends \Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation\AbstractOrderConfirmationBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -112330,6 +116328,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation {
      */
     class AdditionalInformation extends \Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation\AbstractOrderConfirmationBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -112366,6 +116365,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation {
      */
     class BillingAddress extends \Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation\AbstractOrderConfirmationBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -112400,6 +116400,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation {
      */
     class BillingWrapper extends \Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation\AbstractOrderConfirmationBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -112415,14 +116416,6 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation {
          * @param string       $content Original block content.
          */
         protected function render_content($order, $permission = false, $attributes = [], $content = '')
-        {
-        }
-        /**
-         * Get the frontend style handle for this block type.
-         *
-         * @return null
-         */
-        protected function get_block_type_style()
         {
         }
     }
@@ -112459,6 +116452,14 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation {
          * @return array|string
          */
         protected function get_block_type_script($key = null)
+        {
+        }
+        /**
+         * Get the frontend style handle for this block type.
+         *
+         * @return string[]
+         */
+        protected function get_block_type_style()
         {
         }
         /**
@@ -112514,6 +116515,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation {
      */
     class Downloads extends \Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation\AbstractOrderConfirmationBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -112584,6 +116586,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation {
      */
     class DownloadsWrapper extends \Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation\AbstractOrderConfirmationBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -112619,20 +116622,13 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation {
         protected function render_content($order, $permission = false, $attributes = [], $content = '')
         {
         }
-        /**
-         * Get the frontend style handle for this block type.
-         *
-         * @return null
-         */
-        protected function get_block_type_style()
-        {
-        }
     }
     /**
      * ShippingAddress class.
      */
     class ShippingAddress extends \Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation\AbstractOrderConfirmationBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -112667,6 +116663,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation {
      */
     class ShippingWrapper extends \Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation\AbstractOrderConfirmationBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -112684,20 +116681,13 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation {
         protected function render_content($order, $permission = false, $attributes = [], $content = '')
         {
         }
-        /**
-         * Get the frontend style handle for this block type.
-         *
-         * @return null
-         */
-        protected function get_block_type_style()
-        {
-        }
     }
     /**
      * Status class.
      */
     class Status extends \Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation\AbstractOrderConfirmationBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -112760,6 +116750,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation {
      */
     class Summary extends \Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation\AbstractOrderConfirmationBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -112779,6 +116770,15 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation {
         {
         }
         /**
+         * Render the email row. The value is an `<address>`, which wptexturize() skips on order pages.
+         *
+         * @param string $email Billing email.
+         * @return string
+         */
+        private function render_email_row(string $email): string
+        {
+        }
+        /**
          * Render row in the order summary.
          *
          * @param string $name name of row.
@@ -112794,6 +116794,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation {
      */
     class Totals extends \Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation\AbstractOrderConfirmationBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -112888,6 +116889,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation {
      */
     class TotalsWrapper extends \Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation\AbstractOrderConfirmationBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -112903,14 +116905,6 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\OrderConfirmation {
          * @param string       $content Original block content.
          */
         protected function render_content($order, $permission = false, $attributes = [], $content = '')
-        {
-        }
-        /**
-         * Get the frontend style handle for this block type.
-         *
-         * @return null
-         */
-        protected function get_block_type_style()
         {
         }
     }
@@ -113098,6 +117092,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
      */
     class ProductAverageRating extends \Automattic\WooCommerce\Blocks\BlockTypes\AbstractBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -113117,14 +117112,6 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
          * phase because we want to load assets only if the block has the content.
          */
         protected function register_block_type_assets()
-        {
-        }
-        /**
-         * Get the frontend style handle for this block type.
-         *
-         * @return null
-         */
-        protected function get_block_type_style()
         {
         }
         /**
@@ -113412,6 +117399,10 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\ProductCollection {
     {
         use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
+         * Option that holds how many products each shop and category page shows on block themes.
+         */
+        private const PRODUCTS_PER_PAGE_OPTION = 'woocommerce_catalog_products_per_page';
+        /**
          * Block name.
          *
          * @var string
@@ -113442,6 +117433,20 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\ProductCollection {
          * - Set up QueryBuilder, Renderer and HandlerRegistry.
          */
         protected function initialize()
+        {
+        }
+        /**
+         * Use the saved products per page on shop and category pages.
+         *
+         * In wp-admin it keeps the store default, so the editor shows that number until a value is saved.
+         *
+         * @internal
+         * @since 11.4.0
+         *
+         * @param int $per_page Products per page from the store settings or another filter.
+         * @return int
+         */
+        public function handle_loop_shop_per_page($per_page)
         {
         }
         /**
@@ -113651,7 +117656,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\ProductCollection {
          *
          * @param array    $attributes Block attributes.
          * @param string   $content Block content.
-         * @param WP_Block $block Block instance.
+         * @param \WP_Block $block Block instance.
          *
          * @return string | void Rendered block output.
          */
@@ -113888,9 +117893,10 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\ProductCollection {
         /**
          * Return a query that filters products by rating.
          *
+         * @param array|null $filter_params Local selections, or null for global query vars.
          * @return array
          */
-        private function get_filter_by_rating_query()
+        private function get_filter_by_rating_query(?array $filter_params = null)
         {
         }
         /**
@@ -113947,9 +117953,10 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\ProductCollection {
         /**
          * Get the active Product Filter URL query variables.
          *
+         * @param array|null $filter_params Local selections, or null for global query vars.
          * @return array
          */
-        private function get_applied_filter_query_vars(): array
+        private function get_applied_filter_query_vars(?array $filter_params = null): array
         {
         }
         /**
@@ -114393,7 +118400,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\ProductCollection {
          * Prepare and execute a query for the Product Collection block.
          * This method is used by the Product Collection block and the No Results block.
          *
-         * @param WP_Block $block Block instance.
+         * @param \WP_Block $block Block instance.
          */
         public static function prepare_and_execute_query($block)
         {
@@ -114414,7 +118421,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes\ProductCollection {
          * Helper function that constructs a WP_Query args array from
          * a Product Collection or global query.
          *
-         * @param WP_Block $block Block instance.
+         * @param \WP_Block $block Block instance.
          * @param int      $page  Current query's page.
          *
          * @return array Returns the constructed WP_Query arguments.
@@ -114504,6 +118511,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
      */
     class ProductDescription extends \Automattic\WooCommerce\Blocks\BlockTypes\AbstractBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -114520,14 +118528,6 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
          * @return string Rendered block output.
          */
         protected function render($attributes, $content, $block)
-        {
-        }
-        /**
-         * Disable the frontend stylesheet for this block type. It does not have one.
-         *
-         * @return null
-         */
-        protected function get_block_type_style()
         {
         }
         /**
@@ -114732,7 +118732,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
          *
          * @param array    $attributes Block attributes.
          * @param string   $content    Block content.
-         * @param WP_Block $block      Block instance.
+         * @param \WP_Block $block      Block instance.
          * @return string Rendered block type output.
          */
         protected function render($attributes, $content, $block)
@@ -114817,7 +118817,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
          *
          * @param array    $block_attributes Block attributes.
          * @param string   $content          Block content.
-         * @param WP_Block $block            Block instance.
+         * @param \WP_Block $block            Block instance.
          * @return string Rendered block type output.
          */
         protected function render($block_attributes, $content, $block)
@@ -114826,7 +118826,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
         /**
          * Retrieve the attribute count for current block.
          *
-         * @param WP_Block $block      Block instance.
+         * @param \WP_Block $block      Block instance.
          * @param string   $slug       Attribute slug.
          * @param string   $query_type Query type, accept 'and' or 'or'.
          */
@@ -115045,7 +119045,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
          *
          * @param array    $attributes Block attributes.
          * @param string   $content    Block content.
-         * @param WP_Block $block      Block instance.
+         * @param \WP_Block $block      Block instance.
          * @return string Rendered block type output.
          */
         protected function render($attributes, $content, $block)
@@ -115054,7 +119054,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
         /**
          * Retrieve the price filter data for current block.
          *
-         * @param WP_Block $block Block instance.
+         * @param \WP_Block $block Block instance.
          */
         private function get_filtered_price($block)
         {
@@ -115122,7 +119122,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
          *
          * @param array    $attributes Block attributes. Default empty array.
          * @param string   $content    Block content. Default empty string.
-         * @param WP_Block $block      Block instance.
+         * @param \WP_Block $block      Block instance.
          * @return string Rendered block type output.
          */
         protected function render($attributes, $content, $block)
@@ -115131,7 +119131,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
         /**
          * Retrieve the rating filter data for current block.
          *
-         * @param WP_Block $block Block instance.
+         * @param \WP_Block $block Block instance.
          */
         private function get_rating_counts($block)
         {
@@ -115224,7 +119224,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
          *
          * @param array    $attributes Block attributes. Default empty array.
          * @param string   $content    Block content. Default empty string.
-         * @param WP_Block $block      Block instance.
+         * @param \WP_Block $block      Block instance.
          * @return string Rendered block type output.
          */
         protected function render($attributes, $content, $block)
@@ -115233,7 +119233,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
         /**
          * Retrieve the status filter data for current block.
          *
-         * @param WP_Block $block Block instance.
+         * @param \WP_Block $block Block instance.
          */
         private function get_stock_status_counts($block)
         {
@@ -115320,7 +119320,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
          *
          * @param array    $block_attributes Block attributes.
          * @param string   $content          Block content.
-         * @param WP_Block $block            Block instance.
+         * @param \WP_Block $block            Block instance.
          * @return string Rendered block type output.
          */
         protected function render($block_attributes, $content, $block)
@@ -115342,7 +119342,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
         /**
          * Retrieve the taxonomy term counts for current block.
          *
-         * @param WP_Block $block    Block instance.
+         * @param \WP_Block $block    Block instance.
          * @param string   $taxonomy Taxonomy slug.
          * @return array Term counts with term_id as key and count as value.
          */
@@ -115487,17 +119487,6 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
          * @return string - Unique navigation ID.
          */
         private function generate_navigation_id($block)
-        {
-        }
-        /**
-         * Parse the filter parameters from the URL.
-         * For now we only get the global query params from the URL. In the future,
-         * we should get the query params based on $query_id.
-         *
-         * @param int $query_id Query ID.
-         * @return array Parsed filter params.
-         */
-        private function get_filter_params($query_id)
         {
         }
         /**
@@ -115802,6 +119791,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
      */
     class ProductImage extends \Automattic\WooCommerce\Blocks\BlockTypes\AbstractBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -115915,6 +119905,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
      */
     class ProductImageGallery extends \Automattic\WooCommerce\Blocks\BlockTypes\AbstractBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -115973,6 +119964,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
      */
     class ProductMeta extends \Automattic\WooCommerce\Blocks\BlockTypes\AbstractBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -116003,14 +119995,6 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
          * @return null
          */
         protected function get_block_type_script($key = null)
-        {
-        }
-        /**
-         * Get the frontend style handle for this block type.
-         *
-         * @return null
-         */
-        protected function get_block_type_style()
         {
         }
     }
@@ -116080,14 +120064,6 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
          * @var string
          */
         protected $api_version = '3';
-        /**
-         * Get the frontend style handle for this block type.
-         *
-         * @return null
-         */
-        protected function get_block_type_style()
-        {
-        }
         /**
          * Overwrite parent method to prevent script registration.
          *
@@ -116545,6 +120521,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
      */
     class ProductRating extends \Automattic\WooCommerce\Blocks\BlockTypes\AbstractBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -116569,7 +120546,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
         /**
          * Get the frontend style handle for this block type.
          *
-         * @return null
+         * @return string[]
          */
         protected function get_block_type_style()
         {
@@ -116597,6 +120574,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
      */
     class ProductRatingCounter extends \Automattic\WooCommerce\Blocks\BlockTypes\AbstractBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -116616,14 +120594,6 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
          * phase because we want to load assets only if the block has the content.
          */
         protected function register_block_type_assets()
-        {
-        }
-        /**
-         * Get the frontend style handle for this block type.
-         *
-         * @return null
-         */
-        protected function get_block_type_style()
         {
         }
         /**
@@ -116649,6 +120619,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
      */
     class ProductRatingStars extends \Automattic\WooCommerce\Blocks\BlockTypes\AbstractBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -116708,6 +120679,17 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
         {
         }
         /**
+         * Get the frontend style handles for this block type.
+         *
+         * The interactivity build writes this block's stylesheet to the woocommerce/ folder, so the default
+         * path would 404. The handle names stay the same for code that depends on or dequeues them.
+         *
+         * @return string[]
+         */
+        protected function get_block_type_style()
+        {
+        }
+        /**
          * Render the block.
          *
          * @param array     $attributes Block attributes.
@@ -116719,12 +120701,23 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
         protected function render($attributes, $content, $block)
         {
         }
+        /**
+         * Get the result count as plain text, with each text fragment (such as the hidden sort label) separated by a space.
+         *
+         * @param string $markup Result count markup.
+         *
+         * @return string Text for screen readers.
+         */
+        private function get_announcement_text(string $markup): string
+        {
+        }
     }
     /**
      * ProductSKU class.
      */
     class ProductSKU extends \Automattic\WooCommerce\Blocks\BlockTypes\AbstractBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -116769,6 +120762,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
      */
     class ProductSaleBadge extends \Automattic\WooCommerce\Blocks\BlockTypes\AbstractBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -116845,6 +120839,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
      */
     class ProductSpecifications extends \Automattic\WooCommerce\Blocks\BlockTypes\AbstractBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -116950,6 +120945,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
      */
     class ProductSummary extends \Automattic\WooCommerce\Blocks\BlockTypes\AbstractBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -117140,8 +121136,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
         /**
          * Determines whether a block list contains a block that uses the featured image.
          *
-         * @param WP_Block_List $inner_blocks Inner block instance.
-         *
+         * @param \WP_Block_List $inner_blocks Inner block instance.
          * @return bool Whether the block list contains a block that uses the featured image.
          */
         protected function block_core_post_template_uses_featured_image($inner_blocks)
@@ -117164,6 +121159,7 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
      */
     class ProductTitle extends \Automattic\WooCommerce\Blocks\BlockTypes\AbstractBlock
     {
+        use \Automattic\WooCommerce\Blocks\BlockTypes\EnableBlockJsonAssetsTrait;
         /**
          * Block name.
          *
@@ -117845,6 +121841,16 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
          */
         protected $block_name = 'reviews-by-category';
         /**
+         * Get the frontend styles, including shared component styles.
+         *
+         * @since 11.4.0
+         *
+         * @return string[]
+         */
+        protected function get_block_type_style()
+        {
+        }
+        /**
          * Get the frontend script handle for this block type.
          *
          * @see $this->register_block_type()
@@ -117876,6 +121882,16 @@ namespace Automattic\WooCommerce\Blocks\BlockTypes {
          * @var string
          */
         protected $block_name = 'reviews-by-product';
+        /**
+         * Get the frontend styles, including shared component styles.
+         *
+         * @since 11.4.0
+         *
+         * @return string[]
+         */
+        protected function get_block_type_style()
+        {
+        }
         /**
          * Get the frontend script handle for this block type.
          *
@@ -118514,6 +122530,12 @@ namespace Automattic\WooCommerce\Blocks {
          */
         protected $asset_data_registry;
         /**
+         * Controller for lazy-loaded blocks.
+         *
+         * @var BlockTypesLazyController
+         */
+        private $lazy_blocks_controller;
+        /**
          * Holds the registered blocks that have WooCommerce blocks as their parents.
          *
          * @var array List of registered blocks.
@@ -118533,7 +122555,7 @@ namespace Automattic\WooCommerce\Blocks {
         /**
          * Constructor.
          *
-         * @param \Automattic\WooCommerce\Blocks\Assets\Api          $asset_api Instance of the asset API.
+         * @param \Automattic\WooCommerce\Blocks\Assets\Api          $asset_api           Instance of the asset API.
          * @param \Automattic\WooCommerce\Blocks\Assets\AssetDataRegistry $asset_data_registry Instance of the asset data registry.
          */
         public function __construct(\Automattic\WooCommerce\Blocks\Assets\Api $asset_api, \Automattic\WooCommerce\Blocks\Assets\AssetDataRegistry $asset_data_registry)
@@ -118556,6 +122578,8 @@ namespace Automattic\WooCommerce\Blocks {
         }
         /**
          * Register blocks, hooking up assets and render functions as needed.
+         *
+         * @return void
          */
         public function register_blocks()
         {
@@ -118787,6 +122811,107 @@ namespace Automattic\WooCommerce\Blocks {
          * @return array Modified breadcrumb items.
          */
         public function apply_woocommerce_breadcrumb_filters($items)
+        {
+        }
+    }
+    /**
+     * Registers side-effect-free blocks deferring class instantiation to render time.
+     *
+     * @internal
+     */
+    final class BlockTypesLazyController
+    {
+        /**
+         * Instance of the asset API.
+         *
+         * @var \Automattic\WooCommerce\Blocks\Assets\Api
+         */
+        private \Automattic\WooCommerce\Blocks\Assets\Api $asset_api;
+        /**
+         * Instance of the asset data registry.
+         *
+         * @var \Automattic\WooCommerce\Blocks\Assets\AssetDataRegistry
+         */
+        private \Automattic\WooCommerce\Blocks\Assets\AssetDataRegistry $asset_data_registry;
+        /**
+         * Processed block classes registry (class FQN → full block name).
+         *
+         * @var array<string,string>
+         */
+        private array $registered_blocks = array();
+        /**
+         * Constructor.
+         *
+         * @param \Automattic\WooCommerce\Blocks\Assets\Api          $asset_api           Instance of the asset API.
+         * @param \Automattic\WooCommerce\Blocks\Assets\AssetDataRegistry $asset_data_registry Instance of the asset data registry.
+         */
+        public function __construct(\Automattic\WooCommerce\Blocks\Assets\Api $asset_api, \Automattic\WooCommerce\Blocks\Assets\AssetDataRegistry $asset_data_registry)
+        {
+        }
+        /**
+         * Register side-effect-free blocks (class instantiation deferred to render time).
+         *
+         * @param string[] $whitelist Block class FQNs intended for initialization.
+         * @return string[]
+         */
+        public function register_blocks(array $whitelist): array
+        {
+        }
+        /**
+         * Create a render callback that lazily instantiates the block class on it's first render.
+         *
+         * @param string $block_type_class Fully-qualified class name.
+         * @return callable
+         */
+        private function create_lazy_render_callback(string $block_type_class): callable
+        {
+        }
+        /**
+         * Side effect free and stateless Cart inner blocks.
+         *
+         * @return array<string,string>
+         */
+        private function get_cart_inner_blocks(): array
+        {
+        }
+        /**
+         * Side effect free and stateless Checkout inner blocks.
+         *
+         * @return array<string,string>
+         */
+        private function get_checkout_inner_blocks(): array
+        {
+        }
+        /**
+         * Side effect free and stateless MiniCart inner blocks.
+         *
+         * @return array<string,string>
+         */
+        private function get_mini_cart_inner_blocks(): array
+        {
+        }
+        /**
+         * Side effect free and stateless order confirmation blocks.
+         *
+         * @return array<string,string>
+         */
+        private function get_order_confirmation_blocks(): array
+        {
+        }
+        /**
+         * Side effect free and stateless add to cart with options blocks.
+         *
+         * @return array<string,string>
+         */
+        private function get_add_to_cart_with_options_blocks(): array
+        {
+        }
+        /**
+         * Side effect free and stateless product display element blocks.
+         *
+         * @return array<string,string>
+         */
+        private function get_product_display_element_blocks(): array
         {
         }
     }
@@ -120290,6 +124415,25 @@ namespace Automattic\WooCommerce\Blocks\Domain\Services {
         {
         }
         /**
+         * Validates customer field values one by one and returns the ones that can be saved.
+         *
+         * Adds an error for each required field that is empty and each value that fails its field rules. Location-level rules are
+         * not run here; use validate_fields_for_location() for those.
+         *
+         * @since 11.4.0
+         *
+         * @param \WC_Customer $customer         Customer the values are for, used to evaluate conditional rules.
+         * @param array       $field_values     Field values keyed by field ID, used to check required fields.
+         * @param array       $sanitized_values Sanitized field values keyed by field ID, used for validation and the returned values.
+         * @param string      $location         The location of the fields (address|contact).
+         * @param string      $group            The group of the fields (billing|shipping|other).
+         * @param \WP_Error    $errors           Error object that receives an error for each invalid field.
+         * @return array Values to save keyed by field ID. Empty optional fields are included as ''.
+         */
+        public function get_valid_customer_field_values(\WC_Customer $customer, array $field_values, array $sanitized_values, string $location, string $group, \WP_Error $errors): array
+        {
+        }
+        /**
          * Validates a set of fields for a given location against custom validation rules.
          *
          * @param array  $fields Array of key value pairs of field values to validate.
@@ -120857,6 +125001,23 @@ namespace Automattic\WooCommerce\Blocks\Domain\Services\CheckoutFieldsSchema {
          * @return bool|\WP_Error True if the field options are valid, a WP_Error otherwise.
          */
         public static function is_valid_schema($rules)
+        {
+        }
+        /**
+         * Reports the first `pattern` value or `patternProperties` key the browser cannot compile.
+         *
+         * This check is separate from meta-schema validation so PHP-valid rules can
+         * remain registered and enforced on the server.
+         *
+         * @internal For exclusive usage of WooCommerce core, backwards compatibility not guaranteed.
+         *
+         * @since 11.4.0
+         *
+         * @param mixed  $rules The rules to walk.
+         * @param string $path  The path to the rules, for the error message.
+         * @return \WP_Error|null An error describing the pattern, or null when every pattern is usable.
+         */
+        public static function find_unsupported_pattern($rules, string $path = '')
         {
         }
         /**
@@ -122886,11 +127047,11 @@ namespace Automattic\WooCommerce\Blocks\SharedStores {
      *   `register_getters()`.
      *
      * The derived getters are mirrored in the JS store
-     * (client/blocks/assets/js/base/stores/woocommerce/products.ts) so that
+     * (client/blocks/assets/js/base/stores/products.ts) so that
      * directive bindings like `state.productInContext.sku` resolve during
      * server-side rendering as well as on the client.
      *
-     * See client/blocks/assets/js/base/stores/woocommerce/README.md for the
+     * See client/blocks/assets/js/base/stores/README.md for the
      * full model and consumer examples.
      *
      * This is an experimental API and may change in future versions.
@@ -122947,7 +127108,7 @@ namespace Automattic\WooCommerce\Blocks\SharedStores {
          * Register the derived-state getters once.
          *
          * These closures mirror the JS getters in
-         * client/blocks/assets/js/base/stores/woocommerce/products.ts so that
+         * client/blocks/assets/js/base/stores/products.ts so that
          * directives referencing state.mainProductInContext /
          * state.productVariationInContext / state.productInContext resolve
          * during SSR. Because they read from
@@ -122957,6 +127118,15 @@ namespace Automattic\WooCommerce\Blocks\SharedStores {
          * @return void
          */
         private static function register_getters(): void
+        {
+        }
+        /**
+         * Omit image metadata from client state; product galleries hydrate their own image data.
+         *
+         * @param array $products Products or variations keyed by ID.
+         * @return array Product data without images.
+         */
+        private static function remove_images(array $products): array
         {
         }
         /**
@@ -123489,12 +127659,48 @@ namespace Automattic\WooCommerce\Blocks\Templates {
         {
         }
         /**
+         * Register rendering callbacks once the template has been selected.
+         *
+         * @internal
+         *
+         * @param string $template Selected template path.
+         * @return string
+         */
+        public function handle_template_include($template)
+        {
+        }
+        /**
+         * Mark blocks for hook compatibility unless the layer is disabled.
+         *
+         * @internal
+         *
+         * @param array          $parsed_block Parsed block data.
+         * @param array          $source_block Original block data.
+         * @param \WP_Block|null $parent_block Parent block, if any.
+         * @return array
+         */
+        public function handle_render_block_data($parsed_block, $source_block, $parent_block)
+        {
+        }
+        /**
+         * Inject hook output unless the compatibility layer is disabled.
+         *
+         * @internal
+         *
+         * @param string $block_content Rendered block content.
+         * @param array  $block         Parsed block data.
+         * @return string
+         */
+        public function handle_render_block($block_content, $block)
+        {
+        }
+        /**
          * Update the render block data to inject our custom attribute needed to
          * determine which blocks belong to an inherited Products block.
          *
          * @param array         $parsed_block The block being rendered.
          * @param array         $source_block An un-modified copy of $parsed_block, as it appeared in the source content.
-         * @param WP_Block|null $parent_block If this is a nested block, a reference to the parent block.
+         * @param \WP_Block|null $parent_block If this is a nested block, a reference to the parent block.
          *
          * @return array
          */
@@ -125982,6 +130188,12 @@ namespace Automattic\WooCommerce\Blocks\Utils {
         // Empty style array.
         const EMPTY_STYLE = ['class' => '', 'style' => '', 'value' => ''];
         /**
+         * Cached global styles.
+         *
+         * @var array<string,array>
+         */
+        private static array $cached_global_styles = array();
+        /**
          * If color value is in preset format, convert it to a CSS var. Else return same value
          * For example:
          * "var:preset|color|pale-pink" -> "var(--wp--preset--color--pale-pink)"
@@ -126286,6 +130498,28 @@ namespace Automattic\WooCommerce\Blocks\Utils {
          * @return array
          */
         public static function get_classes_and_styles_by_attributes($attributes, $properties = array(), $exclude = array())
+        {
+        }
+        /**
+         * Request-level caching wrapper for wp_get_global_styles, which is pretty expensive in runtime.
+         *
+         * @since 11.4.0
+         *
+         * @param string[] $path Path to the desired global styles value.
+         * @return mixed The resolved global styles value.
+         */
+        public static function get_global_styles(array $path = array())
+        {
+        }
+        /**
+         * Resets the global styles cache.
+         *
+         * @since 11.4.0
+         * @internal
+         *
+         * @return void
+         */
+        public static function reset_global_styles_cache(): void
         {
         }
     }
@@ -129315,6 +133549,48 @@ namespace Automattic\WooCommerce\Database\Migrations {
 }
 namespace Automattic\WooCommerce\Enums {
     /**
+     * Enum class for the Action Scheduler features WooCommerce core relies on and that an older loaded copy may lack.
+     *
+     * Probed by {@see \Automattic\WooCommerce\Internal\Utilities\ActionSchedulerUtil::supports()}.
+     */
+    final class ActionSchedulerFeature
+    {
+        /**
+         * The `$unique` argument of the scheduling functions. Added in Action Scheduler 3.5.0.
+         *
+         * A unique action is only stored when no pending or in-progress action has the same hook and group.
+         * Copies before 4.0.0 do not compare the args ({@see self::UNIQUE_ARGS}).
+         *
+         * @var string
+         */
+        public const UNIQUE = 'unique';
+        /**
+         * The `$priority` argument of the scheduling functions. Added in Action Scheduler 3.6.0.
+         *
+         * @var string
+         */
+        public const PRIORITY = 'priority';
+        /**
+         * Unique actions that take the action args into account, so actions that differ only by args can
+         * coexist. Added in Action Scheduler 4.0.0; earlier copies check uniqueness by hook and group alone.
+         *
+         * @var string
+         */
+        public const UNIQUE_ARGS = 'unique_args';
+        /**
+         * The `as_has_scheduled_action()` function, which sees pending and in-progress actions. Added in Action Scheduler 3.3.0.
+         *
+         * @var string
+         */
+        public const HAS_SCHEDULED_ACTION = 'has_scheduled_action';
+        /**
+         * The `as_enqueue_async_action()` function. Added in Action Scheduler 3.0.0.
+         *
+         * @var string
+         */
+        public const ENQUEUE_ASYNC_ACTION = 'enqueue_async_action';
+    }
+    /**
      * Enum class for the possible values of the 'woocommerce_default_catalog_orderby' option.
      *
      * @since 11.1.0
@@ -130507,21 +134783,21 @@ namespace Automattic\WooCommerce\Gateways\PayPal {
         /**
          * Address policy and priced destination for the current PayPal attempt.
          *
-         * @since 11.3.1
+         * @since 11.4.0
          * @var string
          */
         public const PAYPAL_ORDER_META_ADDRESS_CONTEXT = '_paypal_address_context';
         /**
          * Whether the PayPal destination requires merchant review.
          *
-         * @since 11.3.1
+         * @since 11.4.0
          * @var string
          */
         public const PAYPAL_ORDER_META_ADDRESS_REVIEW = '_paypal_address_review';
         /**
          * Whether an automatic capture hold awaits address confirmation.
          *
-         * @since 11.3.1
+         * @since 11.4.0
          * @var string
          */
         public const PAYPAL_ORDER_META_CAPTURE_AWAITING_ADDRESS = '_paypal_capture_awaiting_address';
@@ -131176,11 +135452,17 @@ namespace Automattic\WooCommerce\Gateways\PayPal {
         /**
          * Onboard the merchant with the Transact platform.
          *
+         * Pass `$force` only when the merchant asked for it. It makes the Jetpack connection package register
+         * even in offline mode and without waiting after an earlier failed registration.
+         *
+         * @param bool $force Whether the merchant asked to set up PayPal.
+         *
          * @return void
          *
          * @since 10.5.0
+         * @since 11.4.0 Added the `$force` parameter.
          */
-        public function do_onboarding(): void
+        public function do_onboarding(bool $force = false): void
         {
         }
         /**
@@ -131935,7 +136217,7 @@ namespace Automattic\WooCommerce\StoreApi {
          * Core's /batch/v1 can't run Store API requests. The Store API batch keeps sub-request nonces, which come from
          * request data, only when it was sent as JSON or with its own Nonce header. A link or cross-site form can't do either.
          *
-         * @since 11.3.1
+         * @since 11.4.0
          * @param mixed            $result  Response to replace the requested version with.
          * @param array            $handler Route handler used for the request.
          * @param \WP_REST_Request $request Request used to generate the response.
@@ -132028,6 +136310,16 @@ namespace Automattic\WooCommerce\StoreApi {
          * @return \WP_Error|null|bool
          */
         public function check_authentication($result)
+        {
+        }
+        /**
+         * Applies Store API rate limiting to a UCP request, passing any other authentication result through unchanged.
+         *
+         * @since 11.4.0
+         * @param \WP_Error|mixed $result Error from another authentication handler, null if we should handle it, or another value if not.
+         * @return \WP_Error|mixed
+         */
+        public function rate_limit_ucp_request($result)
         {
         }
         /**
@@ -133101,6 +137393,15 @@ namespace Automattic\WooCommerce\StoreApi\Utilities {
          * @return bool
          */
         private function order_awaits_first_address(\WC_Order $order_object): bool
+        {
+        }
+        /**
+         * Whether a zero-total order is still awaiting payment, such as a fully discounted renewal order.
+         *
+         * @param \WC_Order $order_object Order object to check.
+         * @return bool
+         */
+        private function is_zero_total_order_awaiting_payment(\WC_Order $order_object): bool
         {
         }
     }
@@ -134221,34 +138522,6 @@ namespace Automattic\WooCommerce\StoreApi\Utilities {
         {
         }
         /**
-         * Re-reads the order so its status reflects whatever the gateway persisted, falling back
-         * to the in-memory order when it can no longer be read.
-         *
-         * @param \WC_Order $order Order object.
-         * @return \WC_Order
-         */
-        private function refresh_order(\WC_Order $order): \WC_Order
-        {
-        }
-        /**
-         * Whether the order has moved beyond the point of awaiting payment.
-         *
-         * An order reaches a gateway awaiting payment or as a draft, so any other status means
-         * something moved it on. This is about the status, not the money: an order parked on-hold
-         * for review counts, because sending the shopper back to place it again would be wrong.
-         *
-         * The statuses a site declares payable count as awaiting payment, so a custom status an
-         * extension parks the order in before the gateway runs is not mistaken for a paid one.
-         * Not needs_payment(): that folds in the order total, and a fully discounted order that
-         * failed would then keep its stock and coupon holds.
-         *
-         * @param \WC_Order $order Order object.
-         * @return bool
-         */
-        private function order_moved_past_payment(\WC_Order $order): bool
-        {
-        }
-        /**
          * Records a failure that happened after payment was taken and reports the checkout as
          * successful, so the shopper is sent to the order confirmation rather than back to retry.
          *
@@ -134526,6 +138799,19 @@ namespace Automattic\WooCommerce\StoreApi\Routes\V1 {
          * @return \WP_REST_Response|\WP_Error
          */
         private function process_order(\WP_REST_Request $request)
+        {
+        }
+        /**
+         * Answers a submit that repeats one the gateway already took, with that order's received page.
+         *
+         * Both redirect fields are set, as on the normal success path: gateway client code reads the
+         * redirect from the payment details rather than from redirect_url.
+         *
+         * @param \WC_Order                              $order   The order the gateway moved past payment.
+         * @param \WP_REST_Request<array<string, mixed>> $request Request object.
+         * @return \WP_REST_Response
+         */
+        private function get_repeat_submit_response(\WC_Order $order, \WP_REST_Request $request)
         {
         }
         /**
@@ -134812,7 +139098,7 @@ namespace Automattic\WooCommerce\StoreApi\Routes\V1 {
          *
          * @param \WP_REST_Request $request Request object.
          *
-         * @return \WP_REST_Response
+         * @return \WP_REST_Response|\WP_Error
          */
         protected function get_route_post_response(\WP_REST_Request $request)
         {
@@ -134829,8 +139115,9 @@ namespace Automattic\WooCommerce\StoreApi\Routes\V1 {
          * @throws \Automattic\WooCommerce\StoreApi\Exceptions\InvalidStockLevelsInCartException On error.
          *
          * @param \WP_REST_Request $request Request object.
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
          *
-         * @return \WP_REST_Response
+         * @return \WP_REST_Response|\WP_Error
          */
         private function pay_for_order(\WP_REST_Request $request)
         {
@@ -136133,6 +140420,464 @@ namespace Automattic\WooCommerce\StoreApi\Routes\V1 {
 }
 namespace Automattic\WooCommerce\StoreApi\Routes\V1\Ucp {
     /**
+     * Shared behaviour of the UCP cart routes.
+     *
+     * Inherits session binding and cart loading from the Store API cart route. Adds the UCP
+     * envelope, and keys the session off the path instead of a header.
+     *
+     * Writes are last-wins, as for every Store API cart: the session row is read when the
+     * request starts and written whole at shutdown, with no lock or version check. Two
+     * callers updating the same cart id at once can overwrite each other's lines.
+     */
+    abstract class AbstractCartRoute extends \Automattic\WooCommerce\StoreApi\Routes\V1\AbstractCartRoute
+    {
+        /**
+         * The routes schema.
+         *
+         * @var string
+         */
+        const SCHEMA_TYPE = 'ucp-cart';
+        /**
+         * Session key marking a cart that was cancelled through UCP.
+         *
+         * Without it a cancelled cart is indistinguishable from an empty one. Read by the UCP
+         * routes only, so a storefront session cloned from the cart keeps working.
+         */
+        const CANCELLED_SESSION_KEY = 'ucp_cart_cancelled';
+        /**
+         * Session key holding the checkout state: `created_at`, and once set `status`, `continue_url`, `order_id` and `fingerprint`.
+         *
+         * Its presence is what makes a cart session a checkout, so the cart routes read it too.
+         */
+        const CHECKOUT_SESSION_KEY = 'ucp_checkout';
+        /**
+         * Most lines one request may name.
+         *
+         * Each line can cost a product lookup, so an open route needs a ceiling. Matches the
+         * catalog search page size, so one page of results always fits in one cart request.
+         */
+        const LINE_ITEMS_MAX = 100;
+        /**
+         * Most discount codes one request may submit.
+         *
+         * Each code costs a coupon lookup and validation, where the Store API takes one code per request.
+         */
+        const DISCOUNT_CODES_MAX = 10;
+        /**
+         * Coupons this request took off the cart because the store has turned coupons off.
+         *
+         * @var array<int, string>
+         */
+        private $disabled_coupons = array();
+        /**
+         * Build the `ucp` envelope for a response from this route.
+         *
+         * @param string $status Response status, `success` or `error`.
+         * @return array
+         */
+        protected function ucp_metadata(string $status): array
+        {
+        }
+        /**
+         * The capability this route answers for, named in every envelope it sends.
+         *
+         * @return string One of the Utils::CAPABILITY_* constants.
+         */
+        protected function capability(): string
+        {
+        }
+        /**
+         * Answer the request, under the `Idempotency-Key` it carries.
+         *
+         * An unsupported version or a payload the route cannot read is refused before the key is
+         * claimed, so a 422 or 415 never touches the store. After that the key is settled before
+         * anything else runs: a replay must not load a session or resolve a cart id, since a
+         * retried `cancel` has to return the stored response rather than the `not_found` its own
+         * first run left behind.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response
+         */
+        public function get_response(\WP_REST_Request $request)
+        {
+        }
+        /**
+         * Refuse an id this store never signed, and restore the token slot afterwards.
+         *
+         * The slot is per-process, so leaving it set would bind the next dispatch in the same
+         * process — an internal `rest_do_request()`, or a test — to this cart's session.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response
+         */
+        private function dispatch_ucp_request(\WP_REST_Request $request): \WP_REST_Response
+        {
+        }
+        /**
+         * Leave the use this session's handed-off order recorded out of a coupon's usage count.
+         *
+         * The order spends the coupon while it awaits payment, and cart validation would otherwise
+         * refuse a usage-limited coupon to the very checkout that spent it.
+         *
+         * @internal
+         *
+         * @param int|string $count Usage count.
+         * @param \WC_Coupon $coupon The coupon.
+         * @return int|string
+         */
+        public function usage_count_without_own_order($count, $coupon)
+        {
+        }
+        /**
+         * Send only the cache directive; the other Store API headers serve browser clients.
+         *
+         * A UCP client holds the cart credential as the path id and reads `id` from the body,
+         * sends no nonce and keeps no hash-keyed cache. Leaving the parent's builder out also
+         * keeps a `Cart-Token` for whatever session is in memory off an answer built before
+         * the route binds one, such as the not-found refusal above.
+         *
+         * @param \WP_REST_Response $response The response object.
+         *
+         * @return \WP_REST_Response
+         */
+        protected function add_response_headers(\WP_REST_Response $response)
+        {
+        }
+        /**
+         * Put the request's cart token slot and `Cart-Token` header back the way they were found.
+         *
+         * @param \WP_REST_Request $request Request object.
+         * @param string           $token   The token the request arrived with, or '' for none.
+         * @param string|null      $header  The header the request object arrived with, or null for none.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         */
+        private function restore_request_cart_token(\WP_REST_Request $request, string $token, ?string $header): void
+        {
+        }
+        /**
+         * Bind the session to the cart id in the route path.
+         *
+         * The parent also lowers each line to the stock left before handling the request. No
+         * human watches a UCP cart and `complete` carries no expected total, so a shortfall is
+         * left in place for cart validation to report instead of being absorbed.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @throws \RuntimeException When a previous cart session load failed.
+         * @throws \Throwable When the cart cannot be loaded.
+         *
+         * @return void
+         */
+        protected function load_cart_session(\WP_REST_Request $request)
+        {
+        }
+        /**
+         * Take the coupons off a cart that got them before the store turned coupons off.
+         *
+         * Core then only refuses to add a coupon: one already applied goes on discounting, into the order.
+         */
+        private function remove_disabled_coupons(): void
+        {
+        }
+        /**
+         * Reset to the cart state a REST request starts from, before anything called wc_load_cart().
+         *
+         * Clearing the session, cart, customer and the one-time load marker lets load_cart()
+         * rebuild through the forced token handler, whatever ran earlier in the request.
+         */
+        private function discard_preloaded_cart_session(): void
+        {
+        }
+        /**
+         * The session handler a UCP cart route binds to.
+         *
+         * Token-keyed, so an id this store signed is the only way to reach a cart. Without a
+         * valid token it mints an empty session, which is what cart creation needs.
+         *
+         * @return string
+         */
+        public static function session_handler_class(): string
+        {
+        }
+        /**
+         * The request's cart id when this store signed it and it has not expired, or '' otherwise.
+         *
+         * Read from the request every time: the route instance outlives a request, so a
+         * cached id would bind the next dispatch in the same process to this cart.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return string
+         */
+        protected function validated_cart_id(\WP_REST_Request $request): string
+        {
+        }
+        /**
+         * Dispatch the request, refusing a cart that was cancelled or that a checkout owns.
+         *
+         * Runs after the session is bound, so one check covers every id-bearing route. A live checkout's
+         * cart is readable but changed only through the checkout routes, which close the buyer's order.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response|\WP_Error
+         */
+        protected function get_response_by_request_method(\WP_REST_Request $request)
+        {
+        }
+        /**
+         * UCP requests are not browser requests, so they carry no nonce.
+         *
+         * Safe because `load_cart_session()` binds every route to the token-keyed session
+         * handler, so no request here reads the browser's session cookie: there is no ambient
+         * credential for a cross-site request to ride on. Cart creation is left open
+         * deliberately — it mints a guest session of its own, whoever is logged in.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return bool
+         */
+        protected function requires_nonce(\WP_REST_Request $request)
+        {
+        }
+        /**
+         * Read the cart id from the route path.
+         *
+         * `get_url_params()` only: `get_param()` merges body and query over it, which would
+         * let a caller name a session the route never handed them.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return string The path-supplied id, or '' when the route has no `id` segment.
+         */
+        protected function route_cart_id(\WP_REST_Request $request): string
+        {
+        }
+        /**
+         * Mint the cart id for the session the request is bound to.
+         *
+         * @return string '' when the session is not the one this request created.
+         */
+        protected function current_cart_id(): string
+        {
+        }
+        /**
+         * Key of the session the request is bound to.
+         *
+         * @return string
+         */
+        protected function bound_session_key(): string
+        {
+        }
+        /**
+         * Whether the bound session's cart was cancelled through UCP.
+         *
+         * @return bool
+         */
+        protected function cart_is_cancelled(): bool
+        {
+        }
+        /**
+         * The bound session's checkout state, with the order filled in once the buyer has paid it.
+         *
+         * Paying happens in the browser, outside this session, so `completed` is read off the
+         * order rather than stored. An order that can no longer be paid, such as one the hold-stock
+         * timer cancelled, drops the hand-off so the status derives again.
+         *
+         * @return array<string, mixed>|null Null when the session holds no checkout.
+         */
+        protected function checkout_state(): ?array
+        {
+        }
+        /**
+         * Whether a checkout is completed or canceled.
+         *
+         * @param array<string, mixed> $state Checkout state.
+         * @return bool
+         */
+        protected function is_terminal(array $state): bool
+        {
+        }
+        /**
+         * Build a successful cart response.
+         *
+         * @param string               $cart_id Cart identifier.
+         * @param array<string, mixed> $context Optional `messages` and `discount_codes`, as {@see CartMapper::build_cart()} takes them.
+         * @return \WP_REST_Response
+         */
+        protected function cart_response(string $cart_id, array $context = array()): \WP_REST_Response
+        {
+        }
+        /**
+         * Build the Store API cart response for the current cart, as nested arrays.
+         *
+         * @return array
+         */
+        protected function cart_item_response(): array
+        {
+        }
+        /**
+         * Build an error response.
+         *
+         * `$status` follows the split UCP draws: a malformed request is a transport error and
+         * keeps a non-2xx status, while a valid request that ends in a refusal is a business
+         * outcome and is reported at 200 through `ucp.status` and `messages`.
+         *
+         * @param string $code Error code.
+         * @param string $message Error message.
+         * @param string $severity Error severity.
+         * @param int    $status HTTP status.
+         * @param string $path JSONPath of the offending field.
+         * @return \WP_REST_Response
+         */
+        protected function ucp_error(string $code, string $message, string $severity, int $status, string $path = '$'): \WP_REST_Response
+        {
+        }
+        /**
+         * Report an error the parent raised in the UCP envelope.
+         *
+         * Every failure the Store API base class produces — a session that fails to load,
+         * a `RouteException` a handler let through, an unexpected exception — funnels through
+         * here. The cart's own code is kept where UCP has a name for it, and the HTTP status
+         * is the parent's. The `cart` payload the parent attaches to a 409 conflict is dropped:
+         * the UCP envelope has no slot for it, and the client re-reads the cart instead.
+         *
+         * @param \WP_Error $error WP Error object.
+         * @return \WP_REST_Response
+         */
+        protected function error_to_response($error)
+        {
+        }
+        /**
+         * Build the response for a cart id that does not resolve.
+         *
+         * Never existed, expired and cancelled are reported alike, and at 200: the request was
+         * valid, so the refusal is a business outcome. See `ucp_error()`.
+         *
+         * @return \WP_REST_Response
+         */
+        protected function ucp_not_found(): \WP_REST_Response
+        {
+        }
+        /**
+         * Parse the `line_items` of a request body into desired quantities.
+         *
+         * Two lines can hold the same product and differ only in cart item data, as an add-on
+         * does, so a payload naming a line is collected per cart item. A line id the cart no
+         * longer holds falls back to `item.id`: the buyer may have removed it meanwhile.
+         *
+         * A malformed payload is refused at 400, an unsellable id at 200 — see `ucp_error()`.
+         *
+         * @param mixed $line_items Raw `line_items` value.
+         * @return array{by_key: array<string, int>, by_product: array<int, int>}|\WP_REST_Response
+         *         Quantities per cart item key and per product id, or an error response.
+         */
+        protected function parse_line_items($line_items)
+        {
+        }
+        /**
+         * Load the product an item id names.
+         *
+         * Ids only, as the catalog routes resolve them: the catalog hands out no SKU
+         * identifier, and a SKU fallback would let a numeric SKU resolve as a post id.
+         *
+         * @param string $item_id Item identifier.
+         * @return \WC_Product|null
+         */
+        private function get_item_product(string $item_id)
+        {
+        }
+        /**
+         * Bring the cart in line with a set of desired quantities.
+         *
+         * `line_items` is the complete desired state, so an unaccounted-for line is removed.
+         * An entry naming a cart item addresses that one; an entry naming only a product takes
+         * the first line holding it, and further lines of that product go.
+         *
+         * A refusal from the cart is returned in the UCP envelope, carrying the cart's own
+         * message, since the Store API error shape has no `ucp` object to read. Removals run
+         * before adds, so the contents are restored first: otherwise replacing a cart with
+         * something out of stock would empty it.
+         *
+         * @param array{by_key: array<string, int>, by_product: array<int, int>} $desired Desired quantities.
+         * @return \WP_REST_Response|null An error response, or null when the cart was updated.
+         * @throws \Throwable Anything other than a cart refusal, after the cart is restored.
+         */
+        protected function apply_line_items(array $desired)
+        {
+        }
+        /**
+         * Read the request's `discounts.codes`, normalized as WooCommerce stores coupon codes.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return array<int, string>|\WP_REST_Response|null The codes, a 400 error response, or null when the request sends none.
+         */
+        protected function parse_discount_codes(\WP_REST_Request $request)
+        {
+        }
+        /**
+         * Replace the cart's coupons with the submitted codes, which an empty list clears.
+         *
+         * A code the cart refuses is reported as a warning at its index, and the rest still apply.
+         *
+         * @param array<int, string>|null $codes Codes from parse_discount_codes(), or null to leave the coupons alone.
+         * @return array<string, mixed> Context for the response: the `discount_codes` to echo and any `messages`.
+         */
+        protected function apply_discount_codes(?array $codes): array
+        {
+        }
+        /**
+         * The discount extension's rejection code for a coupon the cart refused.
+         *
+         * @param string   $code The refused coupon code.
+         * @param int|null $reason The `WC_Coupon::E_WC_COUPON_*` code coupon validation gave, or null when it never ran.
+         * @return string
+         */
+        private function discount_error_code(string $code, ?int $reason): string
+        {
+        }
+        /**
+         * Build the warning reporting a submitted discount code that was not applied.
+         *
+         * @param string $code Rejection code.
+         * @param string $content Message for the buyer.
+         * @param int    $index Position of the code in `discounts.codes`.
+         * @return array
+         */
+        private function discount_warning(string $code, string $content, int $index): array
+        {
+        }
+        /**
+         * Reconcile the cart to the desired quantities.
+         *
+         * @param array{by_key: array<string, int>, by_product: array<int, int>} $desired Desired quantities.
+         * @throws \Automattic\WooCommerce\StoreApi\Exceptions\RouteException When an item cannot be added or adjusted.
+         */
+        private function reconcile_line_items(array $desired): void
+        {
+        }
+    }
+    /**
      * Shared behaviour of the UCP catalog routes.
      */
     abstract class AbstractCatalogRoute extends \Automattic\WooCommerce\StoreApi\Routes\V1\AbstractRoute
@@ -136150,7 +140895,7 @@ namespace Automattic\WooCommerce\StoreApi\Routes\V1\Ucp {
          */
         private $mapper;
         /**
-         * The UCP capability this route serves, one of the UcpUtils::CAPABILITY_* constants.
+         * The UCP capability this route serves, one of the Utils::CAPABILITY_* constants.
          *
          * @return string
          */
@@ -136173,11 +140918,41 @@ namespace Automattic\WooCommerce\StoreApi\Routes\V1\Ucp {
         {
         }
         /**
+         * Refuse an unsupported version or a non-JSON payload before the handler reads anything.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response
+         */
+        public function get_response(\WP_REST_Request $request)
+        {
+        }
+        /**
          * Request body arguments accepted by this route.
          *
          * @return array
          */
         protected function get_request_args(): array
+        {
+        }
+        /**
+         * Validate `filters.price`, refusing values that would silently degrade to something meaningless.
+         *
+         * @param array $filters Request filters.
+         * @return \WP_REST_Response|null Error response, or null when the input is acceptable.
+         */
+        protected function validate_price_filter(array $filters)
+        {
+        }
+        /**
+         * Read the validated `filters.price` bounds, in minor units.
+         *
+         * @param array $filters Request filters.
+         * @return array Optional `min` and `max` keys.
+         */
+        protected function price_bounds(array $filters): array
         {
         }
         /**
@@ -136237,6 +141012,21 @@ namespace Automattic\WooCommerce\StoreApi\Routes\V1\Ucp {
         {
         }
         /**
+         * Whether an agent can open the product by its ID. is_visible() accepts "Search results
+         * only" products only on a storefront search page, but catalog search returns them, so
+         * they are checked as if shown everywhere, keeping the other rules and the filter. The
+         * filter gets the ID, so a callback that reloads the product sees its saved setting.
+         *
+         * Does not call set_catalog_visibility(): an extension can remove `visible` from
+         * woocommerce_product_visibility_options, and that setter would throw on the temporary value.
+         *
+         * @param \WC_Product $product Product, not a variation.
+         * @return bool
+         */
+        private static function is_reachable(\WC_Product $product): bool
+        {
+        }
+        /**
          * Build `messages` entries for products whose variant list was cut short.
          *
          * UCP has no variant pagination, so this message is the only disclosure of a
@@ -136263,6 +141053,449 @@ namespace Automattic\WooCommerce\StoreApi\Routes\V1\Ucp {
          * @return array|null
          */
         protected function currency_warning(array $context, string $store_currency)
+        {
+        }
+    }
+    /**
+     * Shared behaviour of the UCP checkout routes.
+     *
+     * A checkout is a cart session promoted through `POST /checkout-sessions`, so its id is the
+     * cart id and every cart route rule applies: path-bound token session, no nonce, last-wins
+     * writes. The checkout's own state sits beside the cart in the WC session.
+     */
+    abstract class AbstractCheckoutRoute extends \Automattic\WooCommerce\StoreApi\Routes\V1\Ucp\AbstractCartRoute
+    {
+        /**
+         * The routes schema.
+         *
+         * @var string
+         */
+        const SCHEMA_TYPE = 'ucp-checkout';
+        /**
+         * The capability this route answers for.
+         *
+         * @return string
+         */
+        protected function capability(): string
+        {
+        }
+        /**
+         * Build the `ucp` envelope, with the `payment_handlers` registry a checkout response requires.
+         *
+         * Empty: these routes take no payment, and `complete` hands the buyer to the store instead.
+         *
+         * @param string $status Response status, `success` or `error`.
+         * @return array
+         */
+        protected function ucp_metadata(string $status): array
+        {
+        }
+        /**
+         * Build the response for a checkout id that does not resolve.
+         *
+         * Unlike the cart routes, a 404: the checkout REST binding names it as a transport error.
+         *
+         * @return \WP_REST_Response
+         */
+        protected function ucp_not_found(): \WP_REST_Response
+        {
+        }
+        /**
+         * The claim the request in progress holds on its checkout, if it took one.
+         *
+         * @var \Automattic\WooCommerce\StoreApi\Utilities\Ucp\CheckoutSessionClaim|null
+         */
+        private $claim = null;
+        /**
+         * Whether the request still owns its checkout, which one that outlived its claim does not.
+         *
+         * @return bool
+         */
+        protected function owns_checkout(): bool
+        {
+        }
+        /**
+         * Dispatch the request, letting only one request at a time change a checkout.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response|\WP_Error
+         */
+        protected function get_response_by_request_method(\WP_REST_Request $request)
+        {
+        }
+        /**
+         * Undo what a request that lost its claim did outside its session, which was not saved.
+         *
+         * @return void
+         */
+        protected function discard_unsaved_work(): void
+        {
+        }
+        /**
+         * Build the response refusing a request that lost its claim to another.
+         *
+         * @return \WP_REST_Response
+         */
+        protected function taken_over_response(): \WP_REST_Response
+        {
+        }
+        /**
+         * Refuse a request whose session another request saved after this one loaded it.
+         *
+         * @return \WP_REST_Response|null The 409, or null when the session is as it was loaded.
+         */
+        private function refuse_changed_session(): ?\WP_REST_Response
+        {
+        }
+        /**
+         * Load the state of the checkout the route path names, refusing one that cannot be acted on.
+         *
+         * @param bool $for_update Whether the request changes the checkout, which a completed, canceled or paid-but-unconfirmed one refuses.
+         * @return array<string, mixed>|\WP_REST_Response The state, or the 404/409 error response.
+         */
+        protected function open_checkout(bool $for_update)
+        {
+        }
+        /**
+         * Whether the handed-off order holds a payment the store has yet to confirm, such as a bank transfer.
+         *
+         * The buyer paid in the browser, where the cart would have been emptied; this session was not, so
+         * it is locked until the store accepts or cancels that payment, or a second order would be made.
+         *
+         * @param array<string, mixed> $state Checkout state.
+         * @return bool
+         */
+        protected function awaits_confirmation(array $state): bool
+        {
+        }
+        /**
+         * The statuses in which the payment page still takes an order, as `WC_Order::needs_payment()` lists them.
+         *
+         * @param \WC_Order $order The order.
+         * @return array<string>
+         */
+        protected function payable_statuses(\WC_Order $order): array
+        {
+        }
+        /**
+         * Cancel the order handed to the buyer while its payment page would still take it, and forget the hand-off.
+         *
+         * Once the checkout changes or ends, that order no longer matches it and must not be paid.
+         * The state is saved without the hand-off, unless the order was paid meanwhile and stays.
+         *
+         * @param array<string, mixed> $state Checkout state.
+         * @param string               $note Order note explaining the cancellation.
+         * @return array<string, mixed> The state without the hand-off, or unchanged, `order_id` included, when the order was paid meanwhile or could not be cancelled.
+         */
+        protected function cancel_handed_off_order(array $state, string $note): array
+        {
+        }
+        /**
+         * Whether the handed-off order can still be paid, as it can after a cancellation that failed.
+         *
+         * @param array<string, mixed> $state Checkout state.
+         * @return bool
+         */
+        protected function hand_off_is_payable(array $state): bool
+        {
+        }
+        /**
+         * Refuse a request whose order was paid, or put on hold, while it ran, as if it had arrived a moment later.
+         *
+         * An order still payable is one that could not be cancelled, which a retry may yet do.
+         *
+         * @return \WP_REST_Response
+         */
+        protected function refuse_kept_order(): \WP_REST_Response
+        {
+        }
+        /**
+         * Fingerprint what a handed-off order is built from: cart contents and total, coupons, addresses and shipping choice.
+         *
+         * @return string
+         */
+        protected function hand_off_fingerprint(): string
+        {
+        }
+        /**
+         * Store the checkout state in the bound session.
+         *
+         * @param array<string, mixed> $state Checkout state.
+         */
+        protected function save_checkout_state(array $state): void
+        {
+        }
+        /**
+         * Build the response refusing a change to a checkout in a state that does not take one.
+         *
+         * @param string $message Why the change is refused; defaults to the checkout being completed or canceled.
+         * @return \WP_REST_Response
+         */
+        protected function ucp_conflict(string $message = ''): \WP_REST_Response
+        {
+        }
+        /**
+         * Build a successful checkout response.
+         *
+         * A paid checkout is read from its order: the cart session lives on and follows later price and stock changes.
+         * So is one whose payment awaits the store's confirmation, which reads as `complete_in_progress`.
+         * A cart changed behind a hand-off voids it for the read too, until an update or complete cancels the order.
+         *
+         * @param string               $checkout_id Checkout identifier.
+         * @param array<string, mixed> $state Checkout state.
+         * @param int                  $http_status HTTP status.
+         * @param array|null           $cart Store API cart response already built for this request, or null to build it.
+         * @param array<string, mixed> $context Optional `messages` and `discount_codes`, as {@see CheckoutMapper::build_checkout()} takes them.
+         * @return \WP_REST_Response
+         */
+        protected function checkout_response(string $checkout_id, array $state, int $http_status = 200, ?array $cart = null, array $context = array()): \WP_REST_Response
+        {
+        }
+        /**
+         * Build the Store API order response in the shape of a cart response, for the mappers to read.
+         *
+         * The order schema differs from the cart's where an order line is not a cart line: its ids,
+         * its name, and a price that is the product's current one rather than the one paid.
+         *
+         * @param \WC_Order $order The paid or on-hold order.
+         * @return array
+         */
+        private function order_as_cart(\WC_Order $order): array
+        {
+        }
+        /**
+         * Replace the cart lines with the request's `line_items`, when it sends them.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response|null An error response, or null when the lines were applied or left alone.
+         */
+        protected function update_line_items(\WP_REST_Request $request): ?\WP_REST_Response
+        {
+        }
+        /**
+         * Apply the request's `buyer`, `billing_address` and `shipping_address` to the session customer.
+         *
+         * Only the fields sent are changed. Each address is sanitized and validated by the Store API
+         * address schema, as `POST /cart/update-customer` does.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response|null An error response, or null when the customer was updated or left alone.
+         */
+        protected function update_customer(\WP_REST_Request $request): ?\WP_REST_Response
+        {
+        }
+        /**
+         * Name the `buyer` fields the request set, for the response to confirm.
+         *
+         * An empty value is left out: the other address may fill it, and that value is not the request's.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return string[]
+         */
+        protected function buyer_fields_set(\WP_REST_Request $request): array
+        {
+        }
+        /**
+         * Let one address supply what the other lacks, as the storefront's "same address for billing" does.
+         *
+         * Billing follows a shipping change while the two still match and the request names no billing
+         * address of its own. A name or phone held by only one address is copied to the other.
+         *
+         * @param array{billing: array<string, string>, shipping: array<string, string>} $changes Fields the request changes, per address.
+         * @param \WC_Customer                                                           $customer The session customer, before the changes.
+         * @param bool                                                                   $follow Whether billing may follow shipping.
+         * @return array{billing: array<string, string>, shipping: array<string, string>}
+         */
+        private function share_between_addresses(array $changes, \WC_Customer $customer, bool $follow): array
+        {
+        }
+        /**
+         * Copy the scalar fields of a request object into WooCommerce field names.
+         *
+         * @param mixed                 $input Request object, ignored unless an array.
+         * @param array<string, string> $map UCP field name to WooCommerce field name.
+         * @return array<string, string>
+         */
+        private function pick_fields($input, array $map): array
+        {
+        }
+    }
+    /**
+     * UCP `POST /carts` route.
+     */
+    class Carts extends \Automattic\WooCommerce\StoreApi\Routes\V1\Ucp\AbstractCartRoute
+    {
+        /**
+         * The route identifier.
+         *
+         * @var string
+         */
+        const IDENTIFIER = 'ucp-carts';
+        /**
+         * Get the path of this REST route.
+         *
+         * @return string
+         */
+        public function get_path()
+        {
+        }
+        /**
+         * Get the path of this rest route.
+         *
+         * @return string
+         */
+        public static function get_path_regex()
+        {
+        }
+        /**
+         * Get method arguments for this REST route.
+         *
+         * @return array An array of endpoints.
+         */
+        public function get_args()
+        {
+        }
+        /**
+         * Create a cart.
+         *
+         * The id is minted from the session the cart was loaded into, so it is the token
+         * that addresses this cart from now on. `continue_url` carries a link token for the
+         * same session instead, which only lets the buyer's browser copy the cart.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response
+         */
+        protected function get_route_post_response(\WP_REST_Request $request)
+        {
+        }
+    }
+    /**
+     * UCP `GET /carts/{id}` and `PUT /carts/{id}` route.
+     */
+    class CartsById extends \Automattic\WooCommerce\StoreApi\Routes\V1\Ucp\AbstractCartRoute
+    {
+        /**
+         * The route identifier.
+         *
+         * @var string
+         */
+        const IDENTIFIER = 'ucp-carts-by-id';
+        /**
+         * Get the path of this REST route.
+         *
+         * @return string
+         */
+        public function get_path()
+        {
+        }
+        /**
+         * Get the path of this rest route.
+         *
+         * @return string
+         */
+        public static function get_path_regex()
+        {
+        }
+        /**
+         * Get method arguments for this REST route.
+         *
+         * PUT only, as the cart REST binding specifies. PATCH is deliberately not accepted:
+         * `line_items` is the complete desired state, so a partial payload would delete
+         * every line it left out.
+         *
+         * @return array An array of endpoints.
+         */
+        public function get_args()
+        {
+        }
+        /**
+         * Read a cart.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response
+         */
+        protected function get_route_response(\WP_REST_Request $request)
+        {
+        }
+        /**
+         * Replace the contents of a cart.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response
+         */
+        protected function get_route_update_response(\WP_REST_Request $request)
+        {
+        }
+    }
+    /**
+     * UCP `POST /carts/{id}/cancel` route.
+     */
+    class CartsCancel extends \Automattic\WooCommerce\StoreApi\Routes\V1\Ucp\AbstractCartRoute
+    {
+        /**
+         * The route identifier.
+         *
+         * @var string
+         */
+        const IDENTIFIER = 'ucp-carts-cancel';
+        /**
+         * Get the path of this REST route.
+         *
+         * @return string
+         */
+        public function get_path()
+        {
+        }
+        /**
+         * Get the path of this rest route.
+         *
+         * @return string
+         */
+        public static function get_path_regex()
+        {
+        }
+        /**
+         * Get method arguments for this REST route.
+         *
+         * @return array An array of endpoints.
+         */
+        public function get_args()
+        {
+        }
+        /**
+         * Cancel a cart.
+         *
+         * The response carries the cart as it stood before the cancellation, which the
+         * spec requires; the cart itself is emptied and the id stops resolving.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response
+         */
+        protected function get_route_post_response(\WP_REST_Request $request)
         {
         }
     }
@@ -136564,6 +141797,310 @@ namespace Automattic\WooCommerce\StoreApi\Routes\V1\Ucp {
          * @return int
          */
         private function decode_cursor(string $cursor): int
+        {
+        }
+    }
+    /**
+     * UCP `POST /checkout-sessions` route.
+     */
+    class CheckoutSessions extends \Automattic\WooCommerce\StoreApi\Routes\V1\Ucp\AbstractCheckoutRoute
+    {
+        /**
+         * The route identifier.
+         *
+         * @var string
+         */
+        const IDENTIFIER = 'ucp-checkout-sessions';
+        /**
+         * Get the path of this REST route.
+         *
+         * @return string
+         */
+        public function get_path()
+        {
+        }
+        /**
+         * Get the path of this rest route.
+         *
+         * @return string
+         */
+        public static function get_path_regex()
+        {
+        }
+        /**
+         * Get method arguments for this REST route.
+         *
+         * @return array An array of endpoints.
+         */
+        public function get_args()
+        {
+        }
+        /**
+         * Read the id of the cart to promote from the JSON body.
+         *
+         * Creation has no path id; the body's `cart_id` binds the session instead. Safe for the same
+         * reason the path is: the id is a signed token, so it only reaches a cart this store handed out.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return string The cart id, or '' to start from a fresh session.
+         */
+        protected function route_cart_id(\WP_REST_Request $request): string
+        {
+        }
+        /**
+         * Create a checkout, from an existing cart or from line items.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response
+         */
+        protected function get_route_post_response(\WP_REST_Request $request)
+        {
+        }
+        /**
+         * Return a checkout that already exists, warning when the request tried to change it.
+         *
+         * @param \WP_REST_Request     $request Request object.
+         * @param string               $checkout_id Checkout identifier.
+         * @param array<string, mixed> $state Checkout state.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response
+         */
+        private function existing_checkout_response(\WP_REST_Request $request, string $checkout_id, array $state): \WP_REST_Response
+        {
+        }
+    }
+    /**
+     * UCP `GET /checkout-sessions/{id}` and `PUT /checkout-sessions/{id}` route.
+     */
+    class CheckoutSessionsById extends \Automattic\WooCommerce\StoreApi\Routes\V1\Ucp\AbstractCheckoutRoute
+    {
+        /**
+         * The route identifier.
+         *
+         * @var string
+         */
+        const IDENTIFIER = 'ucp-checkout-sessions-by-id';
+        /**
+         * Get the path of this REST route.
+         *
+         * @return string
+         */
+        public function get_path()
+        {
+        }
+        /**
+         * Get the path of this rest route.
+         *
+         * @return string
+         */
+        public static function get_path_regex()
+        {
+        }
+        /**
+         * Get method arguments for this REST route.
+         *
+         * PUT only, as for carts: `line_items` is the complete desired state.
+         *
+         * @return array An array of endpoints.
+         */
+        public function get_args()
+        {
+        }
+        /**
+         * Read a checkout.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response
+         */
+        protected function get_route_response(\WP_REST_Request $request)
+        {
+        }
+        /**
+         * Update a checkout.
+         *
+         * A change drops an earlier escalation and cancels its unpaid order, which no longer
+         * matches the cart, so the status is derived again and `complete` hands off afresh.
+         * That holds for a request refused part-way too, while one that changes nothing keeps the hand-off.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response
+         */
+        protected function get_route_update_response(\WP_REST_Request $request)
+        {
+        }
+    }
+    /**
+     * UCP `POST /checkout-sessions/{id}/cancel` route.
+     */
+    class CheckoutSessionsCancel extends \Automattic\WooCommerce\StoreApi\Routes\V1\Ucp\AbstractCheckoutRoute
+    {
+        /**
+         * The route identifier.
+         *
+         * @var string
+         */
+        const IDENTIFIER = 'ucp-checkout-sessions-cancel';
+        /**
+         * Get the path of this REST route.
+         *
+         * @return string
+         */
+        public function get_path()
+        {
+        }
+        /**
+         * Get the path of this rest route.
+         *
+         * @return string
+         */
+        public static function get_path_regex()
+        {
+        }
+        /**
+         * Get method arguments for this REST route.
+         *
+         * @return array An array of endpoints.
+         */
+        public function get_args()
+        {
+        }
+        /**
+         * Cancel a checkout.
+         *
+         * The cart is kept, so the checkout goes on answering with its canceled payload. An order
+         * handed to the buyer and still unpaid is cancelled too, so it can no longer be paid.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response
+         */
+        protected function get_route_post_response(\WP_REST_Request $request)
+        {
+        }
+    }
+    /**
+     * UCP `POST /checkout-sessions/{id}/complete` route.
+     */
+    class CheckoutSessionsComplete extends \Automattic\WooCommerce\StoreApi\Routes\V1\Ucp\AbstractCheckoutRoute
+    {
+        /**
+         * The route identifier.
+         *
+         * @var string
+         */
+        const IDENTIFIER = 'ucp-checkout-sessions-complete';
+        /**
+         * Get the path of this REST route.
+         *
+         * @return string
+         */
+        public function get_path()
+        {
+        }
+        /**
+         * Get the path of this rest route.
+         *
+         * @return string
+         */
+        public static function get_path_regex()
+        {
+        }
+        /**
+         * Get method arguments for this REST route.
+         *
+         * @return array An array of endpoints.
+         */
+        public function get_args()
+        {
+        }
+        /**
+         * The hand-off of an order this request created, which only its session, once saved, records.
+         *
+         * @var array<string, mixed>|null
+         */
+        private $unsaved_hand_off = null;
+        /**
+         * Cancel the order this request created: a retry finds no record of it, and would make another beside it.
+         *
+         * @return void
+         */
+        protected function discard_unsaved_work(): void
+        {
+        }
+        /**
+         * Hand a ready checkout over to the buyer to pay in the browser.
+         *
+         * No payment is taken through the API, so `payment` is ignored. The cart becomes a pending
+         * order, the Store API draft order of this session, and `continue_url` is its payment page.
+         * Stock is held for the order first, as the Store API checkout does, because the payment
+         * page trusts a pending order's stock to be held and checks nothing itself.
+         * A cart with nothing to pay makes no order, which the payment page would not take: `continue_url` is the cart's own, and the buyer places the order on the store.
+         * A checkout that is not ready yet is returned as it is, with messages naming what is missing.
+         * So is one already handed off and unchanged since, with a warning: its order is not written to again.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @throws \Throwable When holding stock fails for a reason other than stock, or a hook throws.
+         *
+         * @return \WP_REST_Response
+         */
+        protected function get_route_post_response(\WP_REST_Request $request)
+        {
+        }
+        /**
+         * Record the order as started by an AI shopper, so its origin is not Unknown.
+         *
+         * The payment page records no attribution of its own.
+         * The source is the host of the `profile` parameter in the `UCP-Agent` header, or `ucp` when that parameter is missing or its host is not a hostname.
+         * A parameter only counts when its name is exactly `profile` and it is outside a quoted value.
+         * The header is not verified, so the host is a detail and not part of the origin.
+         * Saved only with order attribution on, and never over attribution the order already has.
+         *
+         * @param \WC_Order        $order   The order being handed off.
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         */
+        private function record_attribution(\WC_Order $order, \WP_REST_Request $request): void
+        {
+        }
+        /**
+         * Host of the `profile` parameter in a UCP-Agent header, or `ucp` when it is missing or not a hostname.
+         *
+         * Only a parameter named exactly `profile`, outside a quoted value, counts.
+         *
+         * @param string $header UCP-Agent header value.
+         * @return string
+         */
+        private function agent_profile_host(string $header): string
+        {
+        }
+        /**
+         * Return a checkout whose payment was already handed off, as it stands, with a warning that nothing was done.
+         *
+         * @param string               $checkout_id Checkout identifier.
+         * @param array<string, mixed> $cart Cart response.
+         * @return \WP_REST_Response
+         */
+        private function already_handed_off_response(string $checkout_id, array $cart): \WP_REST_Response
         {
         }
     }
@@ -137399,6 +142936,15 @@ namespace Automattic\WooCommerce\StoreApi\Schemas\V1 {
          * @return bool
          */
         private function is_password_protected($product)
+        {
+        }
+        /**
+         * Prime hierarchical terms cache to reduce queries while generating terms lists in get_item_response method.
+         *
+         * @param \WC_Product $product Product instance.
+         * @return void
+         */
+        private function prime_product_hierarchical_taxonomies_cache(\WC_Product $product): void
         {
         }
         /**
@@ -138963,6 +144509,104 @@ namespace Automattic\WooCommerce\StoreApi\Schemas\V1 {
 }
 namespace Automattic\WooCommerce\StoreApi\Schemas\V1\Ucp {
     /**
+     * Cart item schema whose responses carry raw strings and pre-tax prices, for the
+     * UCP cart routes.
+     *
+     * Agents compare titles literally, so the storefront HTML formatter must not
+     * reach them. Same rule as {@see UcpProductSchema}. Prices are always exclusive
+     * of tax: UCP itemises tax in `totals`, so `price` times quantity must equal the
+     * line subtotal whatever the store's cart display setting.
+     *
+     * @since 11.3.0
+     */
+    class UcpCartItemSchema extends \Automattic\WooCommerce\StoreApi\Schemas\V1\CartItemSchema
+    {
+        /**
+         * The schema item name.
+         *
+         * @var string
+         */
+        protected $title = 'ucp-cart-item';
+        /**
+         * The schema item identifier.
+         *
+         * @var string
+         */
+        const IDENTIFIER = 'ucp-cart-item';
+        /**
+         * Return content unformatted.
+         *
+         * @param string|array $response Data to format.
+         * @return string|array
+         */
+        protected function prepare_html_response($response)
+        {
+        }
+        /**
+         * Price item prices before tax, ignoring the cart display setting.
+         *
+         * @param string $tax_display_mode Requested mode, ignored.
+         * @return string
+         */
+        protected function get_tax_display_mode($tax_display_mode = '')
+        {
+        }
+    }
+    /**
+     * Cart schema the UCP cart routes read from.
+     *
+     * The Store API cart response already applies cart tax display, minor units,
+     * image filters and stock validation; the UCP cart mapper reshapes it. Strings
+     * stay raw, and items come from {@see UcpCartItemSchema} for the same reason.
+     *
+     * @since 11.3.0
+     */
+    class UcpCartSchema extends \Automattic\WooCommerce\StoreApi\Schemas\V1\CartSchema
+    {
+        /**
+         * The schema item name.
+         *
+         * @var string
+         */
+        protected $title = 'ucp-cart';
+        /**
+         * The schema item identifier.
+         *
+         * @var string
+         */
+        const IDENTIFIER = 'ucp-cart';
+        /**
+         * Constructor.
+         *
+         * @param \Automattic\WooCommerce\StoreApi\Schemas\ExtendSchema     $extend Rest Extending instance.
+         * @param \Automattic\WooCommerce\StoreApi\SchemaController $controller Schema Controller instance.
+         */
+        public function __construct(\Automattic\WooCommerce\StoreApi\Schemas\ExtendSchema $extend, \Automattic\WooCommerce\StoreApi\SchemaController $controller)
+        {
+        }
+        /**
+         * Return content unformatted.
+         *
+         * @param string|array $response Data to format.
+         * @return string|array
+         */
+        protected function prepare_html_response($response)
+        {
+        }
+        /**
+         * Get cart validation errors, with messages left raw.
+         *
+         * The parent runs each error through {@see \Automattic\WooCommerce\StoreApi\Schemas\V1\ErrorSchema},
+         * which texturizes the message; agents get the plain wording.
+         *
+         * @param \WC_Cart $cart Cart class instance.
+         * @return array Each `{ code, message }`.
+         */
+        protected function get_cart_errors($cart)
+        {
+        }
+    }
+    /**
      * Placeholder schema for the UCP catalog routes.
      *
      * The routes answer with the UCP envelope rather than a Store API resource, so
@@ -138993,6 +144637,29 @@ namespace Automattic\WooCommerce\StoreApi\Schemas\V1\Ucp {
         }
     }
     /**
+     * Cart schema the UCP checkout routes read from.
+     *
+     * A UCP checkout is a promoted cart, so it reads the same raw-string cart response as
+     * {@see UcpCartSchema}; the UCP checkout mapper reshapes it.
+     *
+     * @since 11.4.0
+     */
+    class UcpCheckoutSchema extends \Automattic\WooCommerce\StoreApi\Schemas\V1\Ucp\UcpCartSchema
+    {
+        /**
+         * The schema item name.
+         *
+         * @var string
+         */
+        protected $title = 'ucp-checkout';
+        /**
+         * The schema item identifier.
+         *
+         * @var string
+         */
+        const IDENTIFIER = 'ucp-checkout';
+    }
+    /**
      * Product schema whose item responses carry raw strings, for the UCP catalog routes.
      *
      * Agents compare titles and SKUs literally, so the storefront HTML formatter
@@ -139021,6 +144688,16 @@ namespace Automattic\WooCommerce\StoreApi\Schemas\V1\Ucp {
          * @return string|array
          */
         protected function prepare_html_response($response)
+        {
+        }
+        /**
+         * Skip term lookups for variations: catalog terms belong to the parent product.
+         *
+         * @param \WC_Product $product Product object.
+         * @param string      $taxonomy Taxonomy name.
+         * @return array Array of terms (id, name, slug).
+         */
+        protected function get_term_list(\WC_Product $product, $taxonomy = '')
         {
         }
     }
@@ -139271,8 +144948,10 @@ namespace Automattic\WooCommerce\StoreApi\Utilities {
          *
          * @param string    $item_id Cart item id.
          * @param int|float $quantity Cart quantity.
+         * @param bool      $refresh_totals Whether to recalculate totals now; pass false when changing several
+         *                                  lines and calling calculate_totals() once afterwards.
          */
-        public function set_cart_item_quantity($item_id, $quantity = 1)
+        public function set_cart_item_quantity($item_id, $quantity = 1, $refresh_totals = true)
         {
         }
         /**
@@ -139504,7 +145183,7 @@ namespace Automattic\WooCommerce\StoreApi\Utilities {
          * @throws \Automattic\WooCommerce\StoreApi\Exceptions\RouteException Exception if invalid data is detected.
          *
          * @param array $request Add to cart request params.
-         * @return \WC_Product|Error Returns a product object if purchasable.
+         * @return \WC_Product Product to add. Throws if it does not exist or is trashed.
          */
         protected function get_product_for_cart($request)
         {
@@ -139582,6 +145261,7 @@ namespace Automattic\WooCommerce\StoreApi\Utilities {
          * Format and sanitize variation data posted to the API.
          *
          * Labels are converted to names (e.g. Size to pa_size), and values are cleaned.
+         * Custom (non-taxonomy) values are stripped of HTML tags but keep percent sequences (e.g. `%20`), which `wc_clean()` would destroy, breaking validation against the stored options.
          *
          * @throws \Automattic\WooCommerce\StoreApi\Exceptions\RouteException Exception if variation cannot be found.
          *
@@ -139619,12 +145299,23 @@ namespace Automattic\WooCommerce\StoreApi\Utilities {
         {
         }
         /**
+         * Generate a cart token that expires at a given time.
+         *
+         * @since 11.4.0
+         * @param string $customer_id The customer ID.
+         * @param int    $expiration  Unix time the token expires.
+         * @return string
+         */
+        public static function get_cart_token_with_expiration(string $customer_id, int $expiration): string
+        {
+        }
+        /**
          * Generate a cart link token.
          *
          * Unlike a cart token, a link token can't be used as a Store API `Cart-Token`. It only lets another browser copy the
          * cart through the `session` query arg, without the customer's details.
          *
-         * @since 11.3.1
+         * @since 11.4.0
          * @param string $customer_id The customer ID.
          * @return string
          */
@@ -139636,7 +145327,7 @@ namespace Automattic\WooCommerce\StoreApi\Utilities {
          *
          * Accepts cart link tokens and cart tokens, so integrations that pass a cart token in the query arg keep working.
          *
-         * @since 11.3.1
+         * @since 11.4.0
          * @param string $token The cart link token or cart token.
          * @return string The customer ID, or an empty string if the token is not valid.
          */
@@ -139655,7 +145346,7 @@ namespace Automattic\WooCommerce\StoreApi\Utilities {
         /**
          * Validate the cart token.
          *
-         * @since 11.3.1 Rejects tokens not issued by the Store API, such as cart link tokens.
+         * @since 11.4.0 Rejects tokens not issued by the Store API, such as cart link tokens.
          * @param string $cart_token The cart token.
          * @return bool
          */
@@ -140092,6 +145783,27 @@ namespace Automattic\WooCommerce\StoreApi\Utilities {
         {
         }
         /**
+         * Checks whether an order still ships physical items while shipping is disabled or no method is registered.
+         *
+         * WC_Order::needs_shipping() returns false in either case, so the products are checked directly. An existing
+         * shipping line means the order still has a destination and its shipping address must be kept.
+         *
+         * @param \WC_Order $order Order to check.
+         * @return bool
+         */
+        private static function ships_items_without_methods(\WC_Order $order): bool
+        {
+        }
+        /**
+         * Gets the unfiltered billing address fields that can be copied to shipping.
+         *
+         * @param \WC_Order $order Order to read.
+         * @return array
+         */
+        private static function get_billing_address_for_shipping(\WC_Order $order): array
+        {
+        }
+        /**
          * Gets the location an order ships to.
          *
          * An order with no shipping address, e.g. one created in the admin, ships to its billing address.
@@ -140293,7 +146005,7 @@ namespace Automattic\WooCommerce\StoreApi\Utilities {
          * WC_Checkout::is_shipping_withheld_for_missing_address(), including its exemption for stores
          * that switch shipping calculation off through the filter.
          *
-         * @since 11.3.1
+         * @since 11.4.0
          *
          * @throws \Automattic\WooCommerce\StoreApi\Exceptions\RouteException If shipping was withheld.
          * @param bool $needs_shipping Whether the order needs shipping.
@@ -140428,11 +146140,85 @@ namespace Automattic\WooCommerce\StoreApi\Utilities {
         {
         }
         /**
-         * Returns the default payment method for a customer.
+         * Returns the payment method the Checkout block carries: the shopper's session choice while that
+         * gateway is available for the cart, otherwise the default from get_default_payment_method(). The
+         * draft response and the draft order sync both use this, so they agree.
+         *
+         * For the Checkout block only. The checkout shortcode and its pay-for-order page list the available
+         * gateways themselves and use get_shortcode_checkout_payment_method().
+         *
+         * @return string
+         */
+        public static function get_checkout_payment_method(): string
+        {
+        }
+        /**
+         * Returns the payment method the checkout shortcode and its pay-for-order page start on. Both list
+         * `$gateways` themselves: the shopper's session choice wins while it is in the list, otherwise the
+         * default saved card's gateway, then the first listed gateway. The `woocommerce_default_payment_method`
+         * filter runs on that default, with `$gateways` as the available gateways.
+         *
+         * @since 11.4.0
+         *
+         * @param array $gateways The gateways available for the cart, keyed by id and in display order.
+         * @return string
+         */
+        public static function get_shortcode_checkout_payment_method(array $gateways): string
+        {
+        }
+        /**
+         * Tells whether one of the given gateways is marked as chosen, as
+         * WC_Payment_Gateways::set_current_gateway() leaves the gateway the checkout starts on.
+         *
+         * @since 11.4.0
+         *
+         * @param array $gateways Payment gateways keyed by id.
+         * @return bool
+         */
+        public static function has_chosen_gateway(array $gateways): bool
+        {
+        }
+        /**
+         * Returns the default payment method for a customer: the default saved card, then the method
+         * remembered in the session, then the first enabled gateway. The `woocommerce_default_payment_method`
+         * filter runs last and can replace that answer.
+         *
+         * The Checkout block lists the enabled gateways in their saved order, so the first enabled one may not
+         * be available for the cart. The checkout shortcode lists the available gateways and starts on the
+         * first of those instead: see get_shortcode_checkout_payment_method().
          *
          * @return string
          */
         public static function get_default_payment_method()
+        {
+        }
+        /**
+         * Runs the `woocommerce_default_payment_method` filter on WooCommerce's own default and checks the answer.
+         *
+         * @param string $payment_method     Gateway id WooCommerce would preselect, or '' when there is none.
+         * @param array  $available_gateways Gateways available for this cart, keyed by id.
+         * @return string
+         */
+        private static function filter_default_payment_method($payment_method, array $available_gateways)
+        {
+        }
+        /**
+         * The default payment method before the filter: saved card, session, then the first listed gateway,
+         * or the first enabled one when no list is given.
+         *
+         * @param array|null $listed_gateways The gateways the checkout lists, keyed by id and in display order.
+         * @return string
+         */
+        private static function get_unfiltered_default_payment_method(?array $listed_gateways = null)
+        {
+        }
+        /**
+         * The payment method remembered in the session, or '' when there is none or no session, as in
+         * WP-CLI, cron and REST requests outside the checkout.
+         *
+         * @return string
+         */
+        private static function get_session_payment_method(): string
         {
         }
     }
@@ -140606,18 +146392,6 @@ namespace Automattic\WooCommerce\StoreApi\Utilities {
          * @return array status=>count pairs.
          */
         public function get_stock_status_counts($request)
-        {
-        }
-        /**
-         * Generate calculate query by stock status.
-         *
-         * @param string $status status to calculate.
-         * @param string $product_query_sql product query for current filter state.
-         * @param array  $stock_status_options available stock status options.
-         *
-         * @return false|string
-         */
-        private function generate_stock_status_count_query($status, $product_query_sql, $stock_status_options)
         {
         }
         /**
@@ -140954,10 +146728,522 @@ namespace Automattic\WooCommerce\StoreApi\Utilities {
         {
         }
     }
+}
+namespace Automattic\WooCommerce\StoreApi\Utilities\Ucp {
+    /**
+     * Maps a Store API cart response onto the UCP cart shape.
+     *
+     * Reads {@see \Automattic\WooCommerce\StoreApi\Schemas\V1\CartSchema} output, so
+     * cart tax display, minor units, image filters and stock validation follow the
+     * storefront. Stateless; the catalog's {@see \Automattic\WooCommerce\Internal\ProductFeed\Mapping\UcpProductMapper}
+     * is the same idea for products.
+     */
+    class CartMapper
+    {
+        /**
+         * Build the UCP cart payload.
+         *
+         * @param array                $cart Store API cart response, as nested arrays.
+         * @param string               $cart_id Cart identifier.
+         * @param array<string, mixed> $context Optional `messages` to merge in, and the `discount_codes` the request submitted.
+         * @return array
+         */
+        public function build_cart(array $cart, string $cart_id, array $context = array()): array
+        {
+        }
+        /**
+         * Build the UCP line items.
+         *
+         * `item.id` is the variation id for variations, matching the ids catalog hands out.
+         *
+         * @param array $items Store API cart items.
+         * @return array
+         */
+        private function line_items(array $items): array
+        {
+        }
+        /**
+         * Build the totals breakdown.
+         *
+         * `subtotal`, `tax` and `total` are always present; a zero `tax` is valid (schema
+         * `minimum` 0) and tells the agent no tax applied. `discount`/`fulfillment`/`fee` are
+         * dropped when zero — the schema forbids a zero `discount` (`exclusiveMaximum` 0), and a
+         * zero shipping or fee is nothing to show. Discounts stay order-level: `discounts.applied`
+         * carries no allocations, and the discount extension totals those under `discount`.
+         *
+         * @param array $cart_totals Store API cart totals, already in minor units.
+         * @return array
+         */
+        private function totals(array $cart_totals): array
+        {
+        }
+        /**
+         * Build the discount extension's `discounts` object.
+         *
+         * `codes` echoes what the request submitted, rejected codes included, or else the coupons applied.
+         * WooCommerce coupons have no buyer-facing name, so the code is the title.
+         *
+         * @param array      $coupons Store API cart coupons.
+         * @param array|null $submitted Normalized codes the request submitted, or null when it sent none.
+         * @return array|null Null when no code was submitted or applied.
+         */
+        private function discounts(array $coupons, ?array $submitted): ?array
+        {
+        }
+        /**
+         * Surface the cart's own validation errors, such as stock that ran out since the
+         * item was added, as recoverable messages.
+         *
+         * @param array $errors Store API cart errors, each `{ code, message }`.
+         * @return array
+         */
+        private function error_messages(array $errors): array
+        {
+        }
+        /**
+         * Build the URL that hands the cart to the buyer's own browser.
+         *
+         * `WC_Session_Handler` clones the cart of the guest session named by the `session`
+         * argument. That is a link token, never the cart id: the URL is shared, and the id is a credential.
+         *
+         * @param string $cart_id Cart identifier.
+         * @return string
+         */
+        public function continue_url(string $cart_id): string
+        {
+        }
+        /**
+         * Resolve the cart's expiry from its token.
+         *
+         * @param string $cart_id Cart identifier.
+         * @return string RFC 3339 timestamp, or '' when the token carries no expiry.
+         */
+        private function expires_at(string $cart_id): string
+        {
+        }
+    }
+    /**
+     * Maps a Store API cart response and the checkout state kept beside it onto the UCP checkout shape.
+     *
+     * Line items, totals, expiry and cart messages come from {@see CartMapper}, so a checkout prices
+     * exactly like the cart it was promoted from. A paid checkout is handed its order in that shape.
+     */
+    class CheckoutMapper
+    {
+        const STATUS_INCOMPLETE = 'incomplete';
+        const STATUS_READY_FOR_COMPLETE = 'ready_for_complete';
+        const STATUS_REQUIRES_ESCALATION = 'requires_escalation';
+        const STATUS_COMPLETE_IN_PROGRESS = 'complete_in_progress';
+        const STATUS_COMPLETED = 'completed';
+        const STATUS_CANCELED = 'canceled';
+        /**
+         * Build the UCP checkout payload, without the `ucp` envelope.
+         *
+         * @param array                $cart Store API cart response, as nested arrays.
+         * @param string               $checkout_id Checkout identifier.
+         * @param array<string, mixed> $state Stored `status` and `continue_url`, the `order_id` of an order handed off for payment, and the `order` once paid.
+         * @param array<string, mixed> $context Optional `messages` and `discount_codes`, as {@see CartMapper::build_cart()} takes them, and the `buyer_fields` to return.
+         * @return array
+         */
+        public function build_checkout(array $cart, string $checkout_id, array $state, array $context = array()): array
+        {
+        }
+        /**
+         * Report what the buyer still has to supply before the checkout can complete.
+         *
+         * @param array $cart Store API cart response.
+         * @return array Error messages, empty when nothing is missing.
+         */
+        private function missing_requirements(array $cart): array
+        {
+        }
+        /**
+         * Labels of the fields an address lacks, by the rules the Store API checkout validates an order's addresses with.
+         *
+         * @param array $address Store API address.
+         * @return array<string>
+         */
+        private function missing_address_fields(array $address): array
+        {
+        }
+        /**
+         * Whether every shipping package of the cart has a rate selected.
+         *
+         * The payment page takes no shipping choice, so an order handed off without one ships for free.
+         *
+         * @param array $cart Store API cart response.
+         * @return bool
+         */
+        private function has_shipping_option(array $cart): bool
+        {
+        }
+        /**
+         * Build the UCP buyer from the cart billing address.
+         *
+         * Confirms what a request set and nothing else: the checkout id is the only credential, so
+         * details are not handed to a request that did not bring them.
+         *
+         * @param array    $billing Store API billing address.
+         * @param string[] $fields Buyer fields the request set.
+         * @return array<string, string> Only the fields that are set.
+         */
+        private function buyer(array $billing, array $fields): array
+        {
+        }
+        /**
+         * Build the legal links the platform has to show the buyer, for the policy pages that are published.
+         *
+         * @return array
+         */
+        private function policy_links(): array
+        {
+        }
+    }
+    /**
+     * Serializes the requests that change one UCP checkout session.
+     *
+     * Caller-supplied idempotency keys only serialize requests that reuse the same key. This claim
+     * is keyed on the session instead, so different keys cannot change one checkout concurrently.
+     *
+     * @internal
+     */
+    final class CheckoutSessionClaim
+    {
+        /**
+         * Prefix that keeps internal claims separate from caller-supplied idempotency keys.
+         */
+        private const KEY_PREFIX = 'ucp-checkout:';
+        /**
+         * Stored claim key.
+         *
+         * @var string
+         */
+        private $key;
+        /**
+         * Random value stored with the claim, naming this request as its owner.
+         *
+         * @var string
+         */
+        private $token;
+        /**
+         * Whether the claim has been released.
+         *
+         * @var bool
+         */
+        private $released = false;
+        /**
+         * Constructor.
+         *
+         * @param string $key Stored claim key.
+         * @param string $token Value stored with the claim, naming its owner.
+         */
+        private function __construct(string $key, string $token)
+        {
+        }
+        /**
+         * Try to claim exclusive use of a checkout session.
+         *
+         * @param string $session_key Key of the session the checkout lives in, not the id the request named it by.
+         * @return self|false|null The owned claim, false when another request owns it, or null when the store is unavailable.
+         */
+        public static function acquire(string $session_key)
+        {
+        }
+        /**
+         * Take over a claim whose owner has gone away, making this request its owner.
+         *
+         * @param string $key Stored claim key.
+         * @param string $token Value naming the new owner.
+         * @return bool True when this request now owns the claim.
+         */
+        private static function take_over_stale(string $key, string $token): bool
+        {
+        }
+        /**
+         * Whether this request still owns the claim, which a request that outlived it may not. An owned claim is renewed.
+         *
+         * @return bool
+         */
+        public function is_held(): bool
+        {
+        }
+        /**
+         * Release the checkout so a later request can proceed.
+         *
+         * Only while this request still owns the claim: one taken over after going stale is its new owner's.
+         *
+         * @internal
+         */
+        public function release(): void
+        {
+        }
+    }
+    /**
+     * The `Idempotency-Key` a UCP write runs under.
+     *
+     * `for_request()` settles a request before anything else runs, or hands back the claim the request
+     * now owns, which `settle()` stores or releases according to the response.
+     */
+    final class IdempotencyClaim
+    {
+        /**
+         * Seconds a client is told to wait before retrying when the key store is unavailable.
+         */
+        const RETRY_AFTER_SECONDS = 30;
+        /**
+         * Shape of an acceptable key: 22 characters of this alphabet carry the 128 bits the spec
+         * asks for, and 191 is the column width. https://ucp.dev/2026-04-08/specification/signatures/#replay-protection
+         */
+        const KEY_PATTERN = '/^[A-Za-z0-9_-]{22,191}\z/';
+        /**
+         * Key this request owns.
+         *
+         * @var string
+         */
+        private $key;
+        /**
+         * Constructor.
+         *
+         * @param string $key Key this request owns.
+         */
+        private function __construct(string $key)
+        {
+        }
+        /**
+         * Settle the `Idempotency-Key` a request carries, before the request runs.
+         *
+         * @param \WP_REST_Request $request Request object.
+         * @param string           $capability UCP capability the route serves, for a refusal's envelope.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response|self|null A response settling the request on its own, the
+         *         claim the request now owns, or null when it runs under no key.
+         */
+        public static function for_request(\WP_REST_Request $request, string $capability)
+        {
+        }
+        /**
+         * Claim a key that was just found free, once; a loss here means another retry holds it.
+         *
+         * @param string $key Idempotency key.
+         * @param string $fingerprint Request fingerprint.
+         * @param string $capability UCP capability the route serves.
+         * @return \WP_REST_Response|self
+         */
+        private static function claim_again(string $key, string $fingerprint, string $capability)
+        {
+        }
+        /**
+         * Record the outcome of the request this claim belongs to, and hand the response back.
+         *
+         * @param \WP_REST_Response $response Response the request produced.
+         * @return \WP_REST_Response The same response.
+         */
+        public function settle(\WP_REST_Response $response): \WP_REST_Response
+        {
+        }
+        /**
+         * Whether a response may be stored for replay.
+         *
+         * @param \WP_REST_Response $response Response to inspect.
+         * @return bool
+         */
+        private static function is_replayable(\WP_REST_Response $response): bool
+        {
+        }
+        /**
+         * Replay a stored response.
+         *
+         * @param array<string, mixed> $existing Stored record.
+         * @return \WP_REST_Response
+         */
+        private static function replay(array $existing): \WP_REST_Response
+        {
+        }
+        /**
+         * Turn decoded JSON objects back into arrays, except those that would then encode as a JSON list.
+         *
+         * An associative decode turns `{}` into `[]`, so an empty registry such as `payment_handlers`
+         * would replay as a list. Such objects stay `stdClass`, and every other one becomes an array.
+         *
+         * @param mixed $value Value from `json_decode()` without associative mode.
+         * @return mixed
+         */
+        private static function restore_json_value($value)
+        {
+        }
+        /**
+         * Refuse a key another request is still working on.
+         *
+         * @param string $capability UCP capability the route serves.
+         * @return \WP_REST_Response
+         */
+        private static function in_flight(string $capability): \WP_REST_Response
+        {
+        }
+        /**
+         * Refuse a write whose key could not be recorded, rather than run it undeduplicated.
+         *
+         * @param string $capability UCP capability the route serves.
+         * @return \WP_REST_Response
+         */
+        private static function store_unavailable(string $capability): \WP_REST_Response
+        {
+        }
+    }
+    /**
+     * Persists UCP `Idempotency-Key` records.
+     */
+    class IdempotencyStore
+    {
+        /**
+         * A request owning the key is still running.
+         */
+        const STATE_IN_PROGRESS = 'in_progress';
+        /**
+         * The response is stored and may be replayed.
+         */
+        const STATE_COMPLETED = 'completed';
+        /**
+         * Action Scheduler hook purging expired records.
+         */
+        const CLEANUP_HOOK = 'woocommerce_cleanup_ucp_idempotency_keys';
+        /**
+         * How long a claim may sit unanswered before another request may take it over.
+         *
+         * Bounds a claim orphaned by a process that died mid-request, which would otherwise answer
+         * `409` until the next sweep. Far above any PHP execution limit, so live work is never taken.
+         */
+        const STALE_CLAIM_SECONDS = 300;
+        /**
+         * Rows the cleanup sweep deletes per statement.
+         */
+        const CLEANUP_BATCH_SIZE = 100;
+        /**
+         * Claim a key for processing.
+         *
+         * Three outcomes: an `INSERT IGNORE` that inserts nothing cannot say by itself whether the
+         * key was already held or the write never landed, and a caller has to tell those apart.
+         *
+         * @param string $key Idempotency key.
+         * @param string $fingerprint Request fingerprint.
+         * @return bool|null True when this caller owns processing, false when the key is already
+         *         held, null when the record could not be written at all.
+         */
+        public static function try_begin(string $key, string $fingerprint)
+        {
+        }
+        /**
+         * Run a write against the record table, reporting a failure instead of swallowing it.
+         *
+         * @param string $sql Prepared statement to run.
+         * @return bool False when the query itself failed.
+         */
+        private static function write(string $sql): bool
+        {
+        }
+        /**
+         * Take over a claim whose owner has gone away.
+         *
+         * @param string $key Idempotency key.
+         * @param int    $stale_after_seconds Age past which an unanswered claim may be taken over.
+         * @return bool True when this caller now owns the claim.
+         */
+        public static function try_take_over_stale(string $key, int $stale_after_seconds): bool
+        {
+        }
+        /**
+         * Reclaim a completed record past retention for a new request.
+         *
+         * @param string $key Idempotency key.
+         * @param string $fingerprint Fingerprint of the request now claiming the key.
+         * @return bool True when this caller now owns the claim.
+         */
+        public static function try_reclaim_expired(string $key, string $fingerprint): bool
+        {
+        }
+        /**
+         * Read a record back.
+         *
+         * @param string $key Idempotency key.
+         * @return array<string, mixed>|null The row, or null when the key is unknown.
+         */
+        public static function find(string $key)
+        {
+        }
+        /**
+         * Store the response a completed request produced.
+         *
+         * @param string $key Idempotency key.
+         * @param int    $status HTTP status of the response.
+         * @param mixed  $data Response body, JSON encoded on the way in.
+         * @return void
+         */
+        public static function finalize(string $key, int $status, $data): void
+        {
+        }
+        /**
+         * Drop a record, releasing the key.
+         *
+         * @param string $key Idempotency key.
+         * @return void
+         */
+        public static function delete(string $key): void
+        {
+        }
+        /**
+         * How long a completed record answers a retry, in seconds.
+         *
+         * @return int
+         */
+        public static function retention_seconds(): int
+        {
+        }
+        /**
+         * Whether a completed record is past retention and no longer answers for its key.
+         *
+         * @param array<string, mixed> $record Row as `find()` returns it.
+         * @return bool
+         */
+        public static function has_expired(array $record): bool
+        {
+        }
+        /**
+         * Delete expired records.
+         *
+         * @return void
+         */
+        public static function cleanup(): void
+        {
+        }
+    }
+    /**
+     * Fingerprints a UCP request, binding an `Idempotency-Key` to the payload it was first used with.
+     *
+     * Covers the method, the resolved route — which carries the cart id — and the body. The body
+     * enters the hash as the raw bytes `Content-Digest` covers, per
+     * https://ucp.dev/2026-04-08/specification/signatures/#replay-protection.
+     */
+    class RequestFingerprint
+    {
+        /**
+         * Fingerprint a request.
+         *
+         * @param \WP_REST_Request $request Request object.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return string 64 character hex digest.
+         */
+        public static function compute(\WP_REST_Request $request): string
+        {
+        }
+    }
     /**
      * Shared helpers for the UCP (Universal Commerce Protocol) routes.
      */
-    class UcpUtils
+    class Utils
     {
         /**
          * UCP specification version these routes implement.
@@ -140976,6 +147262,55 @@ namespace Automattic\WooCommerce\StoreApi\Utilities {
          */
         const CAPABILITY_CATALOG_LOOKUP = 'dev.ucp.shopping.catalog.lookup';
         /**
+         * Capability served by the `/carts` routes.
+         */
+        const CAPABILITY_CART = 'dev.ucp.shopping.cart';
+        /**
+         * Capability served by the `/checkout-sessions` routes.
+         */
+        const CAPABILITY_CHECKOUT = 'dev.ucp.shopping.checkout';
+        /**
+         * Extension of the cart and checkout capabilities that takes discount codes.
+         */
+        const CAPABILITY_DISCOUNT = 'dev.ucp.shopping.discount';
+        /**
+         * How long a cart or checkout id lasts from creation, in seconds.
+         *
+         * @return int
+         */
+        public static function session_lifetime(): int
+        {
+        }
+        /**
+         * Mint the id of a cart or checkout session.
+         *
+         * Signed with a secret of its own, so it is no Store API `Cart-Token` and no `session` link token.
+         *
+         * @param string $customer_id Key of the WooCommerce session the id addresses.
+         * @param int    $expiration Unix time the id stops working.
+         * @return string
+         */
+        public static function session_id(string $customer_id, int $expiration): string
+        {
+        }
+        /**
+         * Read the session key and expiry out of a cart or checkout id.
+         *
+         * @param string $id Cart or checkout id.
+         * @return array{user_id: string, exp: int} Both empty unless the id is signed here and has not expired.
+         */
+        public static function session_id_payload(string $id): array
+        {
+        }
+        /**
+         * Secret the cart and checkout ids are signed with.
+         *
+         * @return string
+         */
+        private static function session_id_secret(): string
+        {
+        }
+        /**
          * Whether the UCP routes are registered.
          *
          * @return bool
@@ -140984,10 +147319,20 @@ namespace Automattic\WooCommerce\StoreApi\Utilities {
         {
         }
         /**
+         * Whether the checkout routes are served.
+         *
+         * They take guest orders only and create no account, so a store that requires one serves none of them.
+         *
+         * @return bool
+         */
+        public static function is_checkout_enabled(): bool
+        {
+        }
+        /**
          * Build the `ucp` envelope every UCP response carries.
          *
-         * UCP requires `capabilities` to name only the capability relevant to the
-         * operation being answered, so each response declares exactly one.
+         * UCP requires `capabilities` to name only what is relevant to the operation being
+         * answered: its own capability, and the extensions declared on it.
          *
          * @param string $capability One of the CAPABILITY_* constants.
          * @param string $status Response status, `success` or `error`.
@@ -140997,7 +147342,7 @@ namespace Automattic\WooCommerce\StoreApi\Utilities {
         {
         }
         /**
-         * Spec and schema references for every capability these routes serve, keyed by capability name.
+         * Spec and schema references for every capability the store serves, keyed by capability name.
          *
          * @return array
          */
@@ -141005,14 +147350,109 @@ namespace Automattic\WooCommerce\StoreApi\Utilities {
         {
         }
         /**
-         * Spec and schema references for a capability.
+         * Build a UCP error response.
+         *
+         * The envelope shape every route shares. `$status` follows the UCP split: a malformed
+         * request keeps a non-2xx status, a valid request that ends in a refusal is a business
+         * outcome reported at 200 through `ucp.status` and `messages`.
          *
          * @param string $capability One of the CAPABILITY_* constants.
-         * @return array
+         * @param string $code Error code.
+         * @param string $message Error message.
+         * @param string $severity Error severity.
+         * @param int    $status HTTP status.
+         * @param string $path JSONPath of the offending field.
+         * @return \WP_REST_Response
          */
-        private static function capability_declaration(string $capability): array
+        public static function error_response(string $capability, string $code, string $message, string $severity, int $status, string $path = '$'): \WP_REST_Response
         {
         }
+        /**
+         * Refuse a request that brought a body or form fields under anything other than a JSON content type.
+         *
+         * A UCP request is a JSON document, so a form or query payload is never read in its
+         * place. A bare request, such as a `cancel`, carries nothing and is not refused.
+         *
+         * @param \WP_REST_Request $request Request object.
+         * @param string           $capability One of the CAPABILITY_* constants.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response|null The 415 refusal, or null when the request may be read.
+         */
+        public static function refuse_non_json_payload(\WP_REST_Request $request, string $capability): ?\WP_REST_Response
+        {
+        }
+        /**
+         * Refuse a request whose `UCP-Agent` header names a protocol version other than VERSION.
+         *
+         * No `supported_versions` are published, so only an exact match is served. A header without a version is not refused.
+         * https://ucp.dev/2026-04-08/specification/overview/#request-time-validation
+         *
+         * @param \WP_REST_Request $request Request object.
+         * @param string           $capability One of the CAPABILITY_* constants.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return \WP_REST_Response|null The 422 refusal, or null when the version is served.
+         */
+        public static function refuse_unsupported_version(\WP_REST_Request $request, string $capability): ?\WP_REST_Response
+        {
+        }
+        /**
+         * Unescaped value of one double-quoted parameter, matched by its exact name.
+         *
+         * A match counts only outside quotes, at the start of the header or after whitespace, a semicolon or a comma.
+         * A repeated name resolves to its last occurrence, as RFC 8941 requires for a dictionary key.
+         *
+         * @param string $header Header value.
+         * @param string $name   Parameter name.
+         * @return string Empty when the parameter is absent.
+         */
+        public static function quoted_header_parameter(string $header, string $name): string
+        {
+        }
+        /**
+         * Read a parameter from the JSON document alone.
+         *
+         * `get_param()` would also resolve it from the form body or the query string. UCP defines
+         * the request as the document, so nothing carried elsewhere is allowed to act.
+         *
+         * @param \WP_REST_Request $request Request object.
+         * @param string           $name Parameter name.
+         *
+         * @phpstan-param \WP_REST_Request<array<string, mixed>> $request
+         *
+         * @return mixed|null The value, or null when the document has none.
+         */
+        public static function json_param(\WP_REST_Request $request, string $name)
+        {
+        }
+        /**
+         * Translate a cart error code into the UCP code closest to it.
+         *
+         * The cart names more reasons than UCP does, so the ones an agent can act on
+         * differently — retry smaller, fix the quantity, or re-read the cart — stay apart
+         * and the rest collapse.
+         *
+         * @param string $code Store API or stock reservation error code.
+         * @param string $fallback UCP code for a cart error UCP has no closer name for.
+         * @return string One of `out_of_stock`, `not_found`, `invalid_quantity` or the fallback.
+         */
+        public static function cart_error_code(string $code, string $fallback = 'item_unavailable'): string
+        {
+        }
+    }
+}
+namespace Automattic\WooCommerce\StoreApi\Utilities {
+    /**
+     * Former name of the UCP helpers, kept so code written against it keeps loading.
+     *
+     * @deprecated since 11.4.0, use \Automattic\WooCommerce\StoreApi\Utilities\Ucp\Utils instead.
+     * @see Utils
+     */
+    class UcpUtils extends \Automattic\WooCommerce\StoreApi\Utilities\Ucp\Utils
+    {
     }
     /**
      * Builds safe Store API responses for unexpected engine failures.
@@ -141431,17 +147871,6 @@ namespace Automattic\WooCommerce\Utilities {
          * @return bool True if the feature is enabled, false if not or if the feature doesn't exist.
          */
         public static function feature_is_enabled(string $feature_id): bool
-        {
-        }
-        /**
-         * Log usage of a deprecated feature.
-         *
-         * This method ensures logging only happens once per request to avoid spam.
-         *
-         * @param string $feature_id       The feature id being checked.
-         * @param string $deprecated_since The version since which the feature is deprecated.
-         */
-        private static function log_deprecated_feature_usage(string $feature_id, string $deprecated_since): void
         {
         }
         /**
@@ -143403,7 +149832,13 @@ namespace {
     {
     }
     /**
-     * Clears the cart session when called.
+     * Empties the cart once the shopper is done with it, for example after an order is placed.
+     *
+     * Also deletes a logged-in customer's saved (persistent) cart, so its items aren't loaded back on the next request.
+     * To reset the cart but keep the saved cart, call `WC()->cart->empty_cart( false )` instead, as `WC_Session_Handler::forget_session()` does.
+     * Creates the cart if it isn't loaded yet, which needs `WC()->session` to be set.
+     *
+     * @since 11.4.0 Deletes the saved cart too. Before 11.4.0 it was kept, and its items came back on the next request.
      */
     function wc_empty_cart()
     {
@@ -144302,7 +150737,11 @@ namespace {
     /**
      * Run a MySQL transaction query, if supported.
      *
+     * Inside a transaction that DatabaseTransaction::run() owns, a start sets a
+     * savepoint, and the matching commit or rollback releases or rolls back to it.
+     *
      * @since 2.5.0
+     * @since 11.4.0 Sets savepoints inside a transaction that DatabaseTransaction::run() owns.
      * @param string $type Types: start (default), commit, rollback.
      * @param bool   $force use of transactions.
      * @return void
@@ -145754,17 +152193,6 @@ namespace {
     {
     }
     /**
-     * Get min/max price meta query args.
-     *
-     * @deprecated 3.6.0
-     * @since 3.0.0
-     * @param array $args Min price and max price arguments.
-     * @return array
-     */
-    function wc_get_min_max_price_meta_query($args)
-    {
-    }
-    /**
      * When a term is split, ensure meta data maintained.
      *
      * @deprecated 3.6.0
@@ -145945,6 +152373,16 @@ namespace {
      * @return string the URL.
      */
     function get_woocommerce_api_url($path)
+    {
+    }
+    /**
+     * Legacy noindex output for transactional pages.
+     *
+     * @since 3.2.0
+     * @deprecated 11.4.0 Use wc_page_no_robots() to filter robots directives instead.
+     * @return void
+     */
+    function wc_page_noindex()
     {
     }
     // Once WooCommerce requires PHP 7.4, the "$x = $x ?? ''" constructs can be replaced with "$x ??= ''".
@@ -146765,7 +153203,7 @@ namespace {
      *
      * This is an experimental API and may change in future versions.
      *
-     * @see plugins/woocommerce/client/blocks/assets/js/base/stores/woocommerce/README.md
+     * @see plugins/woocommerce/client/blocks/assets/js/base/stores/README.md
      *
      * @param string $consent_statement The consent statement acknowledging this is an experimental API.
      * @param int    $product_id        The product ID to load.
@@ -146780,7 +153218,7 @@ namespace {
      *
      * This is an experimental API and may change in future versions.
      *
-     * @see plugins/woocommerce/client/blocks/assets/js/base/stores/woocommerce/README.md
+     * @see plugins/woocommerce/client/blocks/assets/js/base/stores/README.md
      *
      * @param string $consent_statement The consent statement acknowledging this is an experimental API.
      * @param int    $parent_id         The parent product ID.
@@ -146795,7 +153233,7 @@ namespace {
      *
      * This is an experimental API and may change in future versions.
      *
-     * @see plugins/woocommerce/client/blocks/assets/js/base/stores/woocommerce/README.md
+     * @see plugins/woocommerce/client/blocks/assets/js/base/stores/README.md
      *
      * @param string $consent_statement The consent statement acknowledging this is an experimental API.
      * @param int    $parent_id         The parent product ID.
@@ -147244,6 +153682,8 @@ namespace {
      *
      *     @type string $limit         Maximum number of notes to retrieve.
      *                                 Default empty (no limit).
+     *     @type int    $page          Page of notes to retrieve (starting at 1). Use with limit.
+     *                                 Default 1.
      *     @type int    $order_id      Limit results to those affiliated with a given order ID.
      *                                 Default 0.
      *     @type array  $order__in     Array of order IDs to include affiliated notes for.
@@ -148183,6 +154623,19 @@ namespace {
      * @return int
      */
     function wc_products_array_orderby_price($a, $b)
+    {
+    }
+    /**
+     * Get min/max price meta query args for the `_price` meta key.
+     *
+     * Deprecated in 3.6.0 and restored in 11.3.0, because the REST API products and
+     * variations controllers still use it for the min_price and max_price filters.
+     *
+     * @since 3.0.0
+     * @param array|WP_REST_Request<array<string, mixed>> $args Min price and max price arguments.
+     * @return array
+     */
+    function wc_get_min_max_price_meta_query($args)
     {
     }
     /**
@@ -149984,16 +156437,6 @@ namespace {
      * @return void
      */
     function wc_empty_cart_message()
-    {
-    }
-    /**
-     * Disable search engines indexing core, dynamic, cart/checkout pages.
-     *
-     * @todo Deprecated this function after dropping support for WP 5.6.
-     * @since 3.2.0
-     * @return void
-     */
-    function wc_page_noindex()
     {
     }
     /**
